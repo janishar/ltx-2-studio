@@ -459,8 +459,6 @@ def test_orchestration_forwards_keyframes_only_when_given():
     assert seen == [{}, {"seed": 2, "keyframes": kf}]
 
 
-
-
 # --- fork: the diffusion decoder must not collide with ltx studio's live previews ---
 
 
@@ -503,4 +501,3 @@ def test_cli_refuses_diffusion_with_stepwise_previews(tmp_path):
     # conv is unaffected: previews stay available on the default path.
     conv = _parse("--stepwise-image-output-dir", str(tmp_path))
     _require_diffusion_decoder_preconditions(conv, _fake_pack(tmp_path))
-

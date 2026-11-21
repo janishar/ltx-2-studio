@@ -341,6 +341,7 @@ def _run_cli_generate(monkeypatch, *mode_args: str) -> dict:
 
     monkeypatch.setattr(_ts_mod, "TI2VidTwoStagesPipeline", _FakePipe)
     monkeypatch.setattr(cli, "_print_result", lambda *a, **k: None)
+    monkeypatch.setenv("LTX_MODEL", "fake/model")  # fork: no built-in default model
     monkeypatch.setattr(
         "sys.argv",
         ["ltx-2-mlx", "generate", *mode_args, "--prompt", "a fox", "-f", "9", "--frame-rate", "24", "-o", "out.mp4"],

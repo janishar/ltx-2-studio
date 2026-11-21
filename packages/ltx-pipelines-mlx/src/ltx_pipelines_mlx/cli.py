@@ -1157,7 +1157,10 @@ examples:
         help="Path to the HLG master MP4 (EXR frames go beside it as <stem>_<exr-colorspace>_exr/).",
     )
     hdr.add_argument(
-        "--model", "-m", default=os.environ.get(MODEL_ENV), help=f"LTX-2.5 weights: {MODEL_HELP} (default: ${MODEL_ENV})"
+        "--model",
+        "-m",
+        default=os.environ.get(MODEL_ENV),
+        help=f"LTX-2.5 weights: {MODEL_HELP} (default: ${MODEL_ENV})",
     )
     hdr.add_argument(
         "--hdr-lora",
