@@ -5,6 +5,7 @@ from __future__ import annotations
 import mlx.core as mx
 import pytest
 
+from ltx_core_mlx.model.video_vae.diffusion_decoder.keyframes import DecodeKeyframes
 from ltx_core_mlx.model.video_vae.diffusion_decoder.tiling import DiffusionTileConfig
 from ltx_core_mlx.model.video_vae.video_vae import decode_budget_bytes
 from ltx_pipelines_mlx._base import BasePipeline
@@ -22,6 +23,15 @@ def test_diffusion_choice_requires_the_av_weights(tmp_path):
     vd = B.VideoDecoder(tmp_path, video_decoder="diffusion")
     with pytest.raises(FileNotFoundError, match=r"vae_decoder_av\.safetensors"):
         vd.load()
+
+
+def test_forced_single_tile_guard_counts_keyframe_planes():
+    from ltx_core_mlx.model.video_vae.diffusion_decoder.config import LTX_2_5_DIFFUSION_DECODER
+
+    shape = (1, 128, 7, 16, 24)
+    plain = B._DiffusionVideoDecoder._stage5_tokens_for_config(LTX_2_5_DIFFUSION_DECODER, shape)
+    with_planes = B._DiffusionVideoDecoder._stage5_tokens_for_config(LTX_2_5_DIFFUSION_DECODER, shape, 2)
+    assert plain == 49 * 128 * 192 and with_planes == (49 + 2) * 128 * 192
 
 
 def test_stage5_token_estimate_and_guard(monkeypatch):
@@ -47,7 +57,7 @@ def test_diffusion_decode_and_stream_uses_shared_ffmpeg_plumbing(monkeypatch, tm
         config = TINY
         spatial_scale = (32, 32)
 
-        def tiled_decode(self, latent, tiling=None, *, seed=0):
+        def tiled_decode(self, latent, tiling=None, *, seed=0, keyframes=None):
             seen["seed"] = seed
             seen["tiling"] = tiling
             yield mx.zeros((1, 3, 9, 64, 96))
@@ -122,7 +132,7 @@ def _fake_pack(tmp_path):
     return str(tmp_path)
 
 
-@pytest.mark.parametrize("mode", ["--distilled", "--one-stage", "--two-stage", "--two-stages-hq"])
+@pytest.mark.parametrize("mode", ["--distilled", "--one-stage", "--two-stage", "--two-stages-hq", "--dfr"])
 def test_cli_flag_reaches_every_generate_mode(monkeypatch, tmp_path, mode):
     seen = {}
 
@@ -134,6 +144,7 @@ def test_cli_flag_reaches_every_generate_mode(monkeypatch, tmp_path, mode):
             seen["video_decoder"] = getattr(self, "video_decoder", "UNSET")
             seen["diffvae_tile"] = getattr(self, "diffvae_tile", "UNSET")
 
+    import ltx_pipelines_mlx.dfr as dfr
     import ltx_pipelines_mlx.distilled as d
     import ltx_pipelines_mlx.ti2vid_one_stage as o
     import ltx_pipelines_mlx.ti2vid_two_stages as t
@@ -143,6 +154,7 @@ def test_cli_flag_reaches_every_generate_mode(monkeypatch, tmp_path, mode):
     monkeypatch.setattr(o, "TI2VidOneStagePipeline", _FakePipe)
     monkeypatch.setattr(t, "TI2VidTwoStagesPipeline", _FakePipe)
     monkeypatch.setattr(hq, "TI2VidTwoStagesHQPipeline", _FakePipe)
+    monkeypatch.setattr(dfr, "DFRPipeline", _FakePipe)
     from ltx_pipelines_mlx.cli import _build_parser, _cmd_generate
 
     args = _build_parser().parse_args(
@@ -254,7 +266,7 @@ class _TinyDec:
 
 def test_decode_budget_helpers(monkeypatch):
     monkeypatch.delenv("LTX2_VAE_DECODE_BUDGET_GB", raising=False)
-    assert decode_budget_bytes() == 8 * 1024**3
+    assert decode_budget_bytes() == mx.device_info()["memory_size"] // 2
     assert B.diffusion_decode_budget_bytes() == mx.device_info()["memory_size"] // 2
     monkeypatch.setenv("LTX2_VAE_DECODE_BUDGET_GB", "2.5")
     assert decode_budget_bytes() == int(2.5 * 1024**3) == B.diffusion_decode_budget_bytes()
@@ -299,6 +311,19 @@ def test_video_decoder_block_forwards_tile_override(monkeypatch, tmp_path):
     block.diffvae_tile = (0, 0, 0)
     dec = block.load()
     assert isinstance(dec, B._DiffusionVideoDecoder) and dec.tile_override == (0, 0, 0) and dec.weight_bytes == 10
+    assert dec.itemsize == 2
+
+
+def test_fp32_video_decoder_block_budgets_fp32(monkeypatch, tmp_path):
+    (tmp_path / "vae_decoder_av.safetensors").write_bytes(b"x" * 10)
+    monkeypatch.setattr(B, "load_diffusion_decoder", lambda path: _TinyDec())
+    dec = B.VideoDecoder(tmp_path, verbose=False, video_decoder="diffusion", dtype=mx.float32).load()
+    # bf16 file held in fp32: weights and activations are charged at 4 bytes per element.
+    assert dec.weight_bytes == 20 and dec.itemsize == 4
+    seen = {}
+    monkeypatch.setattr(B, "auto_tile_config", lambda *a, **k: seen.update(k))
+    dec.resolve_tiling((1, 8, 5, 3, 3))
+    assert seen["itemsize"] == 4
 
 
 def test_base_pipeline_forwards_diffvae_tile(monkeypatch):
@@ -369,6 +394,73 @@ def test_cli_rejects_diffvae_tile_without_the_diffusion_decoder():
         cli._require_diffusion_decoder_preconditions(args, "/nonexistent")
 
 
+def test_diffusion_decode_and_stream_forwards_keyframes(monkeypatch, tmp_path):
+    seen = {}
+
+    class _Dec:
+        config = TINY
+        spatial_scale = (32, 32)
+
+        def tiled_decode(self, latent, tiling=None, *, seed=0, keyframes=None):
+            seen["keyframes"] = keyframes
+            seen["tiling"] = tiling
+            yield mx.zeros((1, 3, 9, 64, 96))
+
+    monkeypatch.setenv(B.DIFFVAE_MAX_TOKENS_ENV, "10000000")
+    monkeypatch.setattr(B, "_ffmpeg_sink", lambda cmd: _FakeSink())
+    monkeypatch.setattr(B, "stream_chunks_to_ffmpeg", lambda chunks, proc: list(chunks))
+    kf = DecodeKeyframes(mx.zeros((1, 128, 1, 2, 3)), (4,))
+    wrapper = B._DiffusionVideoDecoder(_Dec(), weight_bytes=0, tile_override=(0, 0, 0))
+    wrapper.decode_and_stream(mx.zeros((1, 128, 2, 2, 3)), str(tmp_path / "o.mp4"), seed=1, keyframes=kf)
+    assert seen["keyframes"] is kf
+
+
+def test_conv_video_decoder_warns_and_drops_keyframes(monkeypatch, tmp_path, capsys):
+    calls = {}
+
+    class _Conv:
+        def decode_and_stream(self, latent, output_path, *, frame_rate, audio_path=None, seed=0):
+            calls["kwargs"] = dict(frame_rate=frame_rate, audio_path=audio_path, seed=seed)
+
+    vd = B.VideoDecoder(tmp_path)  # conv
+    vd.verbose = False
+    monkeypatch.setattr(vd, "load", lambda: _Conv())
+    kf = DecodeKeyframes(mx.zeros((1, 128, 1, 2, 3)), (4,))
+    vd.decode_and_stream(mx.zeros((1, 128, 2, 2, 3)), str(tmp_path / "o.mp4"), seed=3, keyframes=kf)
+    assert calls["kwargs"]["seed"] == 3
+    assert "keyframes are ignored" not in capsys.readouterr().err  # quiet: no note
+    vd.verbose = True
+    vd.decode_and_stream(mx.zeros((1, 128, 2, 2, 3)), str(tmp_path / "o.mp4"), seed=3, keyframes=kf)
+    assert "keyframes are ignored by the conv decoder" in capsys.readouterr().err
+
+
+def test_orchestration_forwards_keyframes_only_when_given():
+    from ltx_pipelines_mlx.utils._orchestration import decode_and_save_video
+
+    seen = []
+
+    class _VD:
+        def decode_and_stream(self, latent, output_path, *, frame_rate, audio_path=None, **kw):
+            seen.append(kw)
+
+    decode_and_save_video(_VD(), None, mx.zeros((1,)), mx.zeros((1,)), "o.mp4", frame_rate=24.0, generate_audio=False)
+    kf = DecodeKeyframes(mx.zeros((1, 128, 1, 2, 3)), (4,))
+    decode_and_save_video(
+        _VD(),
+        None,
+        mx.zeros((1,)),
+        mx.zeros((1,)),
+        "o.mp4",
+        frame_rate=24.0,
+        generate_audio=False,
+        seed=2,
+        keyframes=kf,
+    )
+    assert seen == [{}, {"seed": 2, "keyframes": kf}]
+
+
+
+
 # --- fork: the diffusion decoder must not collide with ltx studio's live previews ---
 
 
@@ -411,3 +503,4 @@ def test_cli_refuses_diffusion_with_stepwise_previews(tmp_path):
     # conv is unaffected: previews stay available on the default path.
     conv = _parse("--stepwise-image-output-dir", str(tmp_path))
     _require_diffusion_decoder_preconditions(conv, _fake_pack(tmp_path))
+

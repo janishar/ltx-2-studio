@@ -25,25 +25,29 @@ from ltx_core_mlx.components.patchifiers import (
 from ltx_core_mlx.loader import (
     LTXV_LORA_BLOCK_PREFIX,
     LTXV_LORA_COMFY_RENAMING_MAP,
+    AttachedLoras,
     LoraStateDictWithStrength,
     SafetensorsStateDictLoader,
     StateDict,
     apply_loras,
+    attach_loras,
 )
 from ltx_core_mlx.model.transformer.model import X0Model
 from ltx_core_mlx.model.upsampler import LatentUpsampler
 from ltx_core_mlx.utils.memory import aggressive_cleanup
 from ltx_core_mlx.utils.positions import compute_audio_positions, compute_audio_token_count, compute_video_positions
-from ltx_core_mlx.utils.video import load_video_frames_normalized
 from ltx_core_mlx.utils.weights import apply_quantization, load_split_safetensors
-from ltx_pipelines_mlx._base import BasePipeline
+from ltx_pipelines_mlx._base import BasePipeline, streamed_lora_fuse, unfused_loras_requested
 from ltx_pipelines_mlx.iclora_utils import (
     append_ic_lora_reference_video_conditionings,
     read_lora_reference_downscale_factor,
 )
-from ltx_pipelines_mlx.scheduler import DISTILLED_SIGMAS, STAGE_2_SIGMAS
+from ltx_pipelines_mlx.scheduler import DISTILLED_SIGMAS, STAGE_2_SIGMAS, shorten_schedule
+from ltx_pipelines_mlx.utils.blocks import snap_num_frames
 from ltx_pipelines_mlx.utils.helpers import create_noised_state
+from ltx_pipelines_mlx.utils.media_io import decode_video_by_frame, video_preprocess
 from ltx_pipelines_mlx.utils.samplers import denoise_loop
+from ltx_pipelines_mlx.utils.types import ImageConditioningInput
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +89,8 @@ class ICLoraPipeline(BasePipeline):
 
         # Resolve LoRA paths (download from HuggingFace if needed)
         self._lora_paths = [(_resolve_lora_path(p), s) for p, s in (lora_paths or [])]
+        # Task LoRAs attached as run-time adapters (LTX2_LORA_MODE=unfused), detached in place.
+        self._lora_adapters: AttachedLoras | None = None
 
         # Read reference downscale factor from LoRA metadata.
         # IC-LoRAs trained with low-resolution reference videos store this factor
@@ -134,9 +140,7 @@ class ICLoraPipeline(BasePipeline):
             if self.dev_mode and self.dev_transformer_name:
                 transformer_path = model_dir / self.dev_transformer_name
             else:
-                transformer_path = model_dir / "transformer.safetensors"
-                if not transformer_path.exists():
-                    transformer_path = self._resolve_safetensors(model_dir, "transformer-distilled")
+                transformer_path = self._resolve_distilled_transformer(model_dir)
             self.dit = self._load_transformer_with_optional_streaming(transformer_path)
 
         # VAE encoder (for encoding control videos and I2V images)
@@ -195,6 +199,12 @@ class ICLoraPipeline(BasePipeline):
         In dev mode the distilled LoRA is fused alongside the task IC-LoRA
         (see :meth:`_effective_lora_paths`); LoRA deltas are additive, so
         fusing them together in one pass is order-independent.
+
+        ``LTX2_LORA_MODE=unfused`` (resident model): the task IC-LoRAs are
+        attached as run-time adapters instead, so their small deltas are not
+        lost to the re-quantization; the distilled LoRA of dev mode is still
+        fused (rank 384 on 2.3, 450 on 2.5, on every block linear: unfused it
+        would stay resident and add work to every forward).
         """
         lora_paths = self._effective_lora_paths()
         if not lora_paths:
@@ -202,42 +212,84 @@ class ICLoraPipeline(BasePipeline):
 
         assert self.dit is not None
 
+        if unfused_loras_requested(self.lora_mode, self.low_ram_streaming):
+            self._detach_lora_adapters()  # a second call replaces the adapters instead of stacking them
+            task_paths = list(self._lora_paths)
+            distilled_paths = lora_paths[len(task_paths) :]  # _effective_lora_paths appends it last
+            if distilled_paths:
+                self._fuse_lora_paths_in_place(distilled_paths)
+            if task_paths:
+                self._lora_adapters = attach_loras(self.dit, self._load_lora_sds(task_paths))
+                aggressive_cleanup()
+                logger.info(f"Attached {len(task_paths)} LoRA(s) to {len(self._lora_adapters)} layers (unfused)")
+            return
+
         if self.low_ram_streaming:
             from ltx_core_mlx.loader.block_streaming import BlockLoraSource
 
             sources: list = list(object.__getattribute__(self.dit, "_lora_sources"))
-            for lora_path, strength in lora_paths:
+            n_task = len(self._lora_paths)  # _effective_lora_paths appends the distilled LoRA last
+            for i, (lora_path, strength) in enumerate(lora_paths):
                 sources.append(
                     BlockLoraSource(
                         lora_path,
                         block_prefix=LTXV_LORA_BLOCK_PREFIX,
                         strength=strength,
                         sd_ops=LTXV_LORA_COMFY_RENAMING_MAP,
+                        # Task IC-LoRAs follow LTX2_LORA_MODE; the distilled LoRA always fuses.
+                        fuse=streamed_lora_fuse(self.lora_mode) if i < n_task else True,
                     )
                 )
                 logger.info(f"Attached LoRA streamer: {lora_path} (strength={strength})")
             object.__setattr__(self.dit, "_lora_sources", sources)
             return
 
-        import mlx.utils
+        self._fuse_lora_paths_in_place(lora_paths)
 
-        model_weights = dict(mlx.utils.tree_flatten(self.dit.parameters()))
-        model_sd = StateDict(sd=model_weights, size=0, dtype=set())
-
+    @staticmethod
+    def _load_lora_sds(lora_paths: list[tuple[str, float]]) -> list[LoraStateDictWithStrength]:
+        """Read LoRA files with the ComfyUI key renaming, paired with their strengths."""
         loader = SafetensorsStateDictLoader()
         lora_sds = []
         for lora_path, strength in lora_paths:
             lora_sd = loader.load(lora_path, sd_ops=LTXV_LORA_COMFY_RENAMING_MAP)
             lora_sds.append(LoraStateDictWithStrength(state_dict=lora_sd, strength=strength))
             logger.info(f"Loaded LoRA: {lora_path} (strength={strength})")
+        return lora_sds
+
+    def _fuse_lora_paths_in_place(self, lora_paths: list[tuple[str, float]]) -> None:
+        """Fuse LoRAs into the resident transformer's weights and re-quantize."""
+        import mlx.utils
+
+        assert self.dit is not None
+        model_weights = dict(mlx.utils.tree_flatten(self.dit.parameters()))
+        model_sd = StateDict(sd=model_weights, size=0, dtype=set())
+
+        lora_sds = self._load_lora_sds(lora_paths)
 
         fused_sd = apply_loras(model_sd=model_sd, lora_sd_and_strengths=lora_sds)
 
         apply_quantization(self.dit, fused_sd.sd)
         self.dit.load_weights(list(fused_sd.sd.items()))
+        self._recast_after_inplace_fusion()
         aggressive_cleanup()
 
         logger.info(f"Fused {len(lora_paths)} LoRA(s) into transformer")
+
+    def _detach_lora_adapters(self) -> bool:
+        """Remove the unfused task LoRAs from the transformer, in place.
+
+        Returns:
+            ``True`` if adapters were attached and the resident transformer is now clean of them
+            (``False`` when nothing was attached, or the transformer has been freed since).
+        """
+        adapters = getattr(self, "_lora_adapters", None)
+        if adapters is None:
+            return False
+        adapters.detach()
+        self._lora_adapters = None
+        aggressive_cleanup()
+        return self.dit is not None
 
     def _reload_clean_transformer(self) -> None:
         """Reload the transformer without LoRA for Stage 2.
@@ -252,7 +304,13 @@ class ICLoraPipeline(BasePipeline):
 
         Only used in the legacy distilled (non-dev) path. In dev mode both
         LoRAs are retained across stages, so this is not called.
+
+        With unfused LoRAs (``LTX2_LORA_MODE=unfused``) the weights were never
+        changed, so the adapters are removed in place and nothing is reloaded.
         """
+        if self._detach_lora_adapters():
+            logger.info("Detached unfused LoRAs for Stage 2 (no reload)")
+            return
         if self.low_ram_streaming and self.dit is not None:
             old_sources = list(object.__getattribute__(self.dit, "_lora_sources"))
             object.__setattr__(self.dit, "_lora_sources", [])
@@ -265,10 +323,7 @@ class ICLoraPipeline(BasePipeline):
         self.dit = None
         aggressive_cleanup()
 
-        transformer_path = self.model_dir / "transformer.safetensors"
-        if not transformer_path.exists():
-            transformer_path = self._resolve_safetensors(self.model_dir, "transformer-distilled")
-        self.dit = self._load_transformer_with_optional_streaming(transformer_path)
+        self.dit = self._load_transformer_with_optional_streaming(self._resolve_distilled_transformer(self.model_dir))
         logger.info("Reloaded clean transformer for Stage 2")
 
     def _create_conditionings(
@@ -313,15 +368,17 @@ class ICLoraPipeline(BasePipeline):
         conditionings: list[object] = []
 
         # Image conditionings (I2V) — upstream-iso multi-anchor pattern.
-        # frame_idx==0 → VideoConditionByLatentIndex (replace);
-        # frame_idx>0 → VideoConditionByKeyframeIndex (guide).
+        # ImageReplace → VideoConditionByLatentIndex; ImageGuide → VideoConditionByKeyframeIndex.
         if images:
             from ltx_pipelines_mlx.utils._orchestration import combined_image_conditionings
-            from ltx_pipelines_mlx.utils.args import ImageConditioningInput
+            from ltx_pipelines_mlx.utils.args import ImageConditioningInput, resolve_frame_indices
 
             normalized = [
-                img if isinstance(img, ImageConditioningInput) else ImageConditioningInput(*img) for img in images
+                img if isinstance(img, ImageConditioningInput) else ImageConditioningInput.at(*img) for img in images
             ]
+            normalized = resolve_frame_indices(normalized, num_frames)
+            # Unset CRFs take the checkpoint generation's value (upstream ``resolve_crf``).
+            normalized = self.image_conditioner.resolve_crf(normalized)
             # Stage spatial latent dims (F, H, W) for keyframe positions
             F_lat, H_lat, W_lat = compute_video_latent_shape(num_frames, height, width)
             conditionings.extend(
@@ -345,6 +402,7 @@ class ICLoraPipeline(BasePipeline):
             num_frames=num_frames,
             video_encoder=video_encoder,
             reference_downscale_factor=self.reference_downscale_factor,
+            frame_rate=frame_rate,
             conditioning_attention_strength=conditioning_attention_strength,
             conditioning_attention_mask=conditioning_attention_mask,
         )
@@ -366,7 +424,7 @@ class ICLoraPipeline(BasePipeline):
         seed: int = 42,
         stage1_steps: int | None = None,
         stage2_steps: int | None = None,
-        images: list[tuple[str, int, float]] | None = None,
+        images: list[ImageConditioningInput | tuple[str, int, float]] | None = None,
         conditioning_attention_strength: float = 1.0,
         conditioning_attention_mask: mx.array | None = None,
         skip_stage_2: bool = False,
@@ -422,10 +480,10 @@ class ICLoraPipeline(BasePipeline):
             raise ValueError(
                 f"conditioning_attention_strength must be in [0.0, 1.0], got {conditioning_attention_strength}"
             )
+        num_frames = snap_num_frames(num_frames)
 
-        # Load text encoder, encode, free, then load generation components.
-        # Done manually instead of _encode_text_and_load() to avoid loading
-        # decoders (which we don't need until generate_and_save).
+        # Load text encoder, encode, free, then load generation components
+        # (not the decoders, which wait for generate_and_save).
         self._load_text_encoder()
         video_embeds, audio_embeds = self._encode_text(prompt)
         # NOTE: mx.eval is MLX graph evaluation, NOT Python eval()
@@ -504,7 +562,7 @@ class ICLoraPipeline(BasePipeline):
 
         # Denoise stage 1. Dev and distilled share the fixed 8-step DISTILLED_SIGMAS
         # (the Comfy IC-LoRA workflows use these exact ManualSigmas for stage 1).
-        sigmas_1 = DISTILLED_SIGMAS[: stage1_steps + 1] if stage1_steps else DISTILLED_SIGMAS
+        sigmas_1 = shorten_schedule(DISTILLED_SIGMAS, stage1_steps, keep="start")
         x0_model = X0Model(self.dit)
 
         self._pre_denoise_flush(video_state, audio_state)
@@ -570,15 +628,18 @@ class ICLoraPipeline(BasePipeline):
         enc_w_full = W_full * 32
 
         # Encode I2V images at upscaled resolution (if any) before freeing encoder.
-        # Upstream-iso multi-anchor pattern: frame_idx==0 → LatentIndex, else → KeyframeIndex.
+        # Upstream-iso multi-anchor pattern: ImageReplace → LatentIndex, ImageGuide → KeyframeIndex.
         conditionings_2 = []
         if images:
             from ltx_pipelines_mlx.utils._orchestration import combined_image_conditionings
-            from ltx_pipelines_mlx.utils.args import ImageConditioningInput
+            from ltx_pipelines_mlx.utils.args import ImageConditioningInput, resolve_frame_indices
 
             normalized = [
-                img if isinstance(img, ImageConditioningInput) else ImageConditioningInput(*img) for img in images
+                img if isinstance(img, ImageConditioningInput) else ImageConditioningInput.at(*img) for img in images
             ]
+            normalized = resolve_frame_indices(normalized, num_frames)
+            # Unset CRFs take the checkpoint generation's value (upstream ``resolve_crf``).
+            normalized = self.image_conditioner.resolve_crf(normalized)
 
             F_full, H_full_lat, W_full_lat = compute_video_latent_shape(num_frames, enc_h_full, enc_w_full)
             conditionings_2.extend(
@@ -607,6 +668,7 @@ class ICLoraPipeline(BasePipeline):
                 num_frames=num_frames,
                 video_encoder=self.vae_encoder,
                 reference_downscale_factor=self.reference_downscale_factor,
+                frame_rate=frame_rate,
                 conditioning_attention_strength=conditioning_attention_strength,
                 conditioning_attention_mask=conditioning_attention_mask,
             )
@@ -622,6 +684,9 @@ class ICLoraPipeline(BasePipeline):
         # present to consume the re-appended reference tokens.
         if not self.dev_mode and not control_aware_refine:
             self._reload_clean_transformer()
+            # Stage 1's X0Model still wraps the transformer it was built on, which a reload (fused LoRAs on a
+            # resident model) replaces: stage 2 has to run on the reloaded one, or it keeps the IC-LoRA.
+            x0_model = X0Model(self.dit)
 
         video_tokens_up, _ = self.video_patchifier.patchify(video_upscaled)
 
@@ -632,7 +697,7 @@ class ICLoraPipeline(BasePipeline):
             n = max(1, min(int(refine_steps), len(DISTILLED_SIGMAS) - 1))
             sigmas_2 = DISTILLED_SIGMAS[len(DISTILLED_SIGMAS) - 1 - n :]
         else:
-            sigmas_2 = STAGE_2_SIGMAS[: stage2_steps + 1] if stage2_steps else STAGE_2_SIGMAS
+            sigmas_2 = shorten_schedule(STAGE_2_SIGMAS, stage2_steps, keep="tail")
         start_sigma = sigmas_2[0]
 
         video_positions_2 = compute_video_positions(F, H_full, W_full, frame_rate=frame_rate)
@@ -703,7 +768,7 @@ class ICLoraPipeline(BasePipeline):
         seed: int = 42,
         stage1_steps: int | None = None,
         stage2_steps: int | None = None,
-        images: list[tuple[str, int, float]] | None = None,
+        images: list[ImageConditioningInput | tuple[str, int, float]] | None = None,
         conditioning_attention_strength: float = 1.0,
         skip_stage_2: bool = False,
         single_stage: bool = False,
@@ -793,8 +858,8 @@ def _load_mask_video(
     Returns:
         ``mx.array`` of shape ``(1, 1, F, H, W)``, bfloat16, values in ``[0, 1]``.
     """
-    # load_video_frames_normalized returns shape (1, 3, F, H, W) in [-1, 1].
-    frames = load_video_frames_normalized(mask_path, height, width, num_frames)
+    # (1, 3, F, H, W) in [-1, 1], resized like upstream ``video_preprocess``.
+    frames = video_preprocess(decode_video_by_frame(mask_path, frame_cap=num_frames), height, width)
     # Channel-average (RGB → grayscale): (1, 3, F, H, W) → (1, 1, F, H, W).
     mask = frames.mean(axis=1, keepdims=True)
     # [-1, 1] → [0, 1].

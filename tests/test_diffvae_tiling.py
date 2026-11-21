@@ -11,9 +11,11 @@ from ltx_core_mlx.model.video_vae.diffusion_decoder.config import LTX_2_5_DIFFUS
 from ltx_core_mlx.model.video_vae.diffusion_decoder.tiling import (
     MIN_MODEL_BYTES,
     RESERVE_BYTES,
+    STAGE5_MEM_COEF,
     DiffusionTileConfig,
     DiffusionTileGeometry,
     Interval,
+    _stage4_feature_bytes,
     auto_tile_config,
     build_tile_schedule,
     describe_tiling,
@@ -278,3 +280,30 @@ def test_auto_weights_floor_and_failure():
     assert a == b
     with pytest.raises(ValueError, match="LTX2_VAE_DECODE_BUDGET_GB"):
         auto_tile_config(TINY_G, (5, 3, 3), budget_bytes=_budget(100), weight_bytes=0)
+
+
+def test_estimate_adds_plane_tokens_and_defaults_are_unchanged():
+    geometry = DiffusionTileGeometry.from_config(LTX_2_5_DIFFUSION_DECODER)
+    fhw = (7, 16, 24)
+    base = estimate_untiled_bytes(geometry, fhw)
+    assert estimate_untiled_bytes(geometry, fhw, keyframe_planes=0) == base
+    per_plane = (16 * 8) * (24 * 8) * geometry.stage5_channels * 2 * STAGE5_MEM_COEF
+    assert estimate_untiled_bytes(geometry, fhw, keyframe_planes=2) == base + int(2 * per_plane)
+    # a budget that just fits the plain decode tiles once planes are added
+    weight = 1 << 30
+    budget = base + weight + RESERVE_BYTES + _stage4_feature_bytes(geometry, fhw) + 1
+    assert auto_tile_config(geometry, fhw, budget_bytes=budget, weight_bytes=weight) is None
+    assert auto_tile_config(geometry, fhw, budget_bytes=budget, weight_bytes=weight, keyframe_planes=2) is not None
+
+
+def test_fp32_decoder_doubles_the_estimate_and_tiles_where_bf16_does_not():
+    # HDR runs the diffusion decoder in fp32: activations, stage-4 feature and accumulator double.
+    assert estimate_untiled_bytes(TINY_G, (5, 3, 3), itemsize=4) == 2 * _UNTILED
+    assert _stage4_feature_bytes(TINY_G, (5, 3, 3), 4) == 2 * _S4_BYTES
+    # fp32 usable = budget - weights - reserve - 2 * stage-4 = 2 * _UNTILED - 1: one byte short of the
+    # untiled fp32 decode, which must tile, while bf16 (half the activations) stays untiled.
+    budget = _budget(2 * _UNTILED - 1 + _S4_BYTES)
+    assert auto_tile_config(TINY_G, (5, 3, 3), budget_bytes=budget, weight_bytes=0) is None
+    assert auto_tile_config(TINY_G, (5, 3, 3), budget_bytes=budget, weight_bytes=0, itemsize=2) is None
+    assert auto_tile_config(TINY_G, (5, 3, 3), budget_bytes=budget, weight_bytes=0, itemsize=4) is not None
+    assert auto_tile_config(TINY_G, (5, 3, 3), budget_bytes=budget + 1, weight_bytes=0, itemsize=4) is None

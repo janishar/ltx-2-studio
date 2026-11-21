@@ -42,11 +42,13 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
+import numpy as np
 
 from ltx_core_mlx.duration_head import DurationHead, load_duration_head
 from ltx_core_mlx.model.audio_vae.audio_vae import AudioVAEDecoder
@@ -63,28 +65,33 @@ from ltx_core_mlx.model.video_vae.diffusion_decoder.tiling import (
     output_fhw,
     padded_latent_fhw,
 )
+from ltx_core_mlx.model.video_vae.video_vae import VideoDecoder as _VideoVAEDecoder
+from ltx_core_mlx.model.video_vae.video_vae import VideoEncoder as _VideoVAEEncoder
 from ltx_core_mlx.model.video_vae.video_vae import (
-    VAE_DECODE_BUDGET_ENV,
     _compute_decode_tiling,
     _ffmpeg_sink,
     build_ffmpeg_command,
     decode_budget_bytes,
+    decode_cache_limit,
+    describe_decode_tiling,
+    estimate_decode_peak_bytes,
     stream_chunks_to_ffmpeg,
 )
-from ltx_core_mlx.model.video_vae.video_vae import VideoDecoder as _VideoVAEDecoder
-from ltx_core_mlx.model.video_vae.video_vae import VideoEncoder as _VideoVAEEncoder
 from ltx_core_mlx.text_encoders.gemma.encoders.base_encoder import GemmaLanguageModel
 from ltx_core_mlx.text_encoders.gemma.encoders.encoder_configurator import select_text_encoder
 from ltx_core_mlx.text_encoders.gemma.feature_extractor import GemmaFeaturesExtractorV2
 from ltx_core_mlx.utils.ffmpeg import find_ffmpeg
 from ltx_core_mlx.utils.memory import aggressive_cleanup
 from ltx_core_mlx.utils.weights import load_split_safetensors, remap_audio_vae_keys
+from ltx_pipelines_mlx.utils.constants import detect_params
 from ltx_pipelines_mlx.utils.types import AutoDuration
 
 if TYPE_CHECKING:
     from ltx_core_mlx.model.video_vae.diffusion_decoder import NADiffusionDecoder
     from ltx_core_mlx.model.video_vae.diffusion_decoder.config import DiffusionDecoderConfig
+    from ltx_core_mlx.model.video_vae.diffusion_decoder.keyframes import DecodeKeyframes
     from ltx_core_mlx.text_encoders.gemma.encoders.gemma4_encoder import Gemma4TextEncoder
+    from ltx_pipelines_mlx.utils.args import ImageConditioningInput
 
 logger = logging.getLogger(__name__)
 
@@ -108,10 +115,8 @@ def diffvae_max_tokens() -> int:
 
 
 def diffusion_decode_budget_bytes() -> int:
-    """Decode budget for the diffusion decoder: the shared env var, else half of unified memory."""
-    if VAE_DECODE_BUDGET_ENV in os.environ:
-        return decode_budget_bytes()
-    return int(mx.device_info()["memory_size"]) // 2
+    """Decode budget shared by both decoders: ``LTX2_VAE_DECODE_BUDGET_GB``, else half of unified memory."""
+    return decode_budget_bytes()
 
 
 def _video_vae_names(model_dir: str | Path) -> tuple[str, str]:
@@ -265,15 +270,59 @@ class PromptEncoder:
 
 
 class ImageConditioner:
-    """Owns the video VAE encoder lifecycle.
+    """Owns the video VAE encoder lifecycle, and the CRF image conditionings are re-compressed at.
 
     Mirrors upstream ``utils.blocks.ImageConditioner``. Wraps a callable
-    so that the encoder is built, passed to user code, then freed.
+    so that the encoder is built, passed to user code, then freed. Also the
+    single place that knows what H.264 CRF an image conditioning should be
+    re-compressed at: that value is a property of the model generation, and
+    this block already holds the checkpoint it belongs to. Pipelines call
+    :meth:`resolve_crf` so callers may omit the CRF and still condition the
+    way the model was trained.
     """
 
-    def __init__(self, model_dir: str | Path) -> None:
+    def __init__(self, model_dir: str | Path, dtype: mx.Dtype | None = None) -> None:
         self.model_dir = _resolve_model_dir(model_dir)
+        self.dtype = dtype
         self._encoder: _VideoVAEEncoder | None = None
+        self._default_image_crf: int | None = None
+
+    @property
+    def encoder_path(self) -> Path:
+        """The VAE encoder checkpoint this block loads (``vae_encoder_conv`` on 2.5 packs)."""
+        _decoder_name, encoder_name = _video_vae_names(self.model_dir)
+        return self.model_dir / f"{encoder_name}.safetensors"
+
+    @property
+    def default_image_crf(self) -> int:
+        """The H.264 CRF image conditionings should be re-compressed at for this checkpoint.
+
+        Read from the VAE encoder checkpoint's ``model_version`` metadata (see
+        :func:`~ltx_pipelines_mlx.utils.constants.detect_params`) rather than
+        hardcoded, because the value the model was trained with changed between
+        generations (33 before LTX-2.4, 18 from 2.4 on). Unversioned files (the
+        2.3 MLX packs) get the oldest value. Resolved on first use and cached,
+        so a run without image conditionings never reads the header.
+        """
+        if self._default_image_crf is None:
+            self._default_image_crf = detect_params(self.encoder_path).default_image_crf
+        return self._default_image_crf
+
+    def resolve_crf(self, images: Sequence[ImageConditioningInput]) -> list[ImageConditioningInput]:
+        """Fill in :attr:`default_image_crf` for every conditioning that left its CRF unset (``crf=None``).
+
+        Mirrors upstream ``ImageConditioner.resolve_crf``. Call near the top of a
+        pipeline's generate path: omitting the CRF then means "use what matches
+        this model", while an explicitly passed CRF (including ``0`` for no
+        re-compression) is always honoured.
+
+        Args:
+            images: Image conditioning inputs, possibly with ``crf=None``.
+
+        Returns:
+            The inputs with every ``crf`` set.
+        """
+        return [image if image.crf is not None else replace(image, crf=self.default_image_crf) for image in images]
 
     def load(self) -> _VideoVAEEncoder:
         """Build the VAE encoder (cached)."""
@@ -281,12 +330,14 @@ class ImageConditioner:
             return self._encoder
         self._encoder = _VideoVAEEncoder()
         _decoder_name, encoder_name = _video_vae_names(self.model_dir)
-        weights = load_split_safetensors(self.model_dir / f"{encoder_name}.safetensors", prefix=f"{encoder_name}.")
+        weights = load_split_safetensors(self.encoder_path, prefix=f"{encoder_name}.")
         weights = {
             k.replace("._mean_of_means", ".mean_of_means").replace("._std_of_means", ".std_of_means"): v
             for k, v in weights.items()
         }
         self._encoder.load_weights(list(weights.items()))
+        if self.dtype is not None:
+            self._encoder.set_dtype(self.dtype)
         aggressive_cleanup()
         return self._encoder
 
@@ -325,11 +376,13 @@ class _DiffusionVideoDecoder:
 
     Args:
         decoder: The loaded ``NADiffusionDecoder``.
-        weight_bytes: Size of its weights (charged against the decode budget).
+        weight_bytes: Size of its weights in memory (charged against the decode budget).
         tile_override: ``--diffvae-tile`` value: ``None`` = automatic sizing from the budget,
             ``(0, 0, 0)`` = force one tile (the ``LTX2_DIFFVAE_MAX_TOKENS`` guard applies),
             otherwise explicit tile sizes in frames / pixels with the recommended overlaps.
         verbose: Print the tile schedule and the measured peak Metal memory to stderr.
+        itemsize: Bytes per element of the decoder's run dtype (2 = bf16, 4 = fp32); the activation
+            estimate is calibrated in bf16 and scaled by this.
     """
 
     def __init__(
@@ -339,20 +392,27 @@ class _DiffusionVideoDecoder:
         weight_bytes: int,
         tile_override: tuple[int, int, int] | None = None,
         verbose: bool = False,
+        itemsize: int = 2,
     ) -> None:
         self._decoder = decoder
         self.weight_bytes = weight_bytes
+        self.itemsize = itemsize
         self.tile_override = tile_override
         self.verbose = verbose
 
     @staticmethod
-    def _stage5_tokens_for_config(cfg: DiffusionDecoderConfig, latent_shape: tuple[int, ...]) -> int:
-        """Stage-5 token count of a ``(B, C, F, H, W)`` latent after the size floor, for ``cfg``'s geometry."""
+    def _stage5_tokens_for_config(
+        cfg: DiffusionDecoderConfig, latent_shape: tuple[int, ...], keyframe_planes: int = 0
+    ) -> int:
+        """Stage-5 token count of a ``(B, C, F, H, W)`` latent after the size floor, for ``cfg``'s geometry.
+
+        ``keyframe_planes`` adds one pixel frame's worth of tokens per keyframe plane.
+        """
         geometry = DiffusionTileGeometry.from_config(cfg)
         fhw = padded_latent_fhw(cfg, tuple(latent_shape[2:]))  # type: ignore[arg-type]
         f_px, h_px, w_px = output_fhw(geometry, fhw)
         p = geometry.patch_size
-        return f_px * (h_px // p) * (w_px // p)
+        return (f_px + keyframe_planes) * (h_px // p) * (w_px // p)
 
     @staticmethod
     def estimate_stage5_tokens(latent_shape: tuple[int, ...]) -> int:
@@ -380,16 +440,21 @@ class _DiffusionVideoDecoder:
         """Raise if a forced one-tile decode of ``latent_shape`` exceeds the token guard (2.5 geometry)."""
         cls._raise_if_over_guard(cls.estimate_stage5_tokens(latent_shape), diffvae_max_tokens())
 
-    def resolve_tiling(self, latent_shape: tuple[int, ...]) -> DiffusionTileConfig | None:
+    def resolve_tiling(self, latent_shape: tuple[int, ...], *, keyframe_planes: int = 0) -> DiffusionTileConfig | None:
         """Tiling for ``latent_shape`` from the override or the budget (see the class docstring)."""
         geometry = DiffusionTileGeometry.from_config(self._decoder.config)
         fhw = padded_latent_fhw(self._decoder.config, tuple(latent_shape[2:]))  # type: ignore[arg-type]
         if self.tile_override is None:
             return auto_tile_config(
-                geometry, fhw, budget_bytes=diffusion_decode_budget_bytes(), weight_bytes=self.weight_bytes
+                geometry,
+                fhw,
+                budget_bytes=diffusion_decode_budget_bytes(),
+                weight_bytes=self.weight_bytes,
+                keyframe_planes=keyframe_planes,
+                itemsize=self.itemsize,
             )
         if self.tile_override == (0, 0, 0):
-            tokens = self._stage5_tokens_for_config(self._decoder.config, latent_shape)
+            tokens = self._stage5_tokens_for_config(self._decoder.config, latent_shape, keyframe_planes)
             self._raise_if_over_guard(tokens, diffvae_max_tokens())
             return None
         return DiffusionTileConfig.from_pixels(geometry, *self.tile_override)
@@ -417,15 +482,20 @@ class _DiffusionVideoDecoder:
         audio_path: str | None = None,
         *,
         seed: int = 0,
+        keyframes: DecodeKeyframes | None = None,
     ) -> str:
         """Stream-decode ``video_latent`` into ``output_path`` with optional audio mux."""
-        tiling = self.resolve_tiling(tuple(video_latent.shape))
+        planes = keyframes.num_planes if keyframes is not None else 0
+        tiling = self.resolve_tiling(tuple(video_latent.shape), keyframe_planes=planes)
         if self.verbose:
             fhw = padded_latent_fhw(self._decoder.config, tuple(video_latent.shape[2:]))  # type: ignore[arg-type]
             geometry = DiffusionTileGeometry.from_config(self._decoder.config)
             summary = describe_tiling(geometry, fhw, tiling) if tiling is not None else "tiles=1 (untiled)"
+            if planes:
+                summary += f" keyframes={planes}@{list(keyframes.pixel_frame_indices)}"
             print(
-                f"[diffvae tiling] {summary} budget={diffusion_decode_budget_bytes() / 2**30:.1f} GB",
+                f"[diffvae tiling] {summary} budget={diffusion_decode_budget_bytes() / 2**30:.1f} GB "
+                f"resident={mx.get_active_memory() / 2**30:.2f} GB before decode latent={video_latent.dtype}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -434,8 +504,10 @@ class _DiffusionVideoDecoder:
         cmd = build_ffmpeg_command(find_ffmpeg(), w * sw, h * sh, frame_rate, audio_path, output_path)
         if self.verbose:
             mx.reset_peak_memory()
-        with _ffmpeg_sink(cmd) as proc:
-            stream_chunks_to_ffmpeg(self._decoder.tiled_decode(video_latent, tiling, seed=seed), proc)
+        with decode_cache_limit(), _ffmpeg_sink(cmd) as proc:
+            stream_chunks_to_ffmpeg(
+                self._decoder.tiled_decode(video_latent, tiling, seed=seed, keyframes=keyframes), proc
+            )
         if self.verbose:
             print(
                 f"[diffvae tiling] peak Metal memory {mx.get_peak_memory() / 2**30:.2f} GB", file=sys.stderr, flush=True
@@ -462,12 +534,19 @@ class VideoDecoder:
             (``None`` = automatic sizing from the decode budget).
     """
 
-    def __init__(self, model_dir: str | Path, verbose: bool = True, video_decoder: str = "conv") -> None:
+    def __init__(
+        self,
+        model_dir: str | Path,
+        verbose: bool = True,
+        video_decoder: str = "conv",
+        dtype: mx.Dtype = mx.bfloat16,
+    ) -> None:
         if video_decoder not in VIDEO_DECODER_CHOICES:
             raise ValueError(f"video_decoder must be one of {VIDEO_DECODER_CHOICES}, got {video_decoder!r}")
         self.model_dir = _resolve_model_dir(model_dir)
         self.verbose = verbose
         self.video_decoder = video_decoder
+        self.dtype = dtype
         self.diffvae_tile: tuple[int, int, int] | None = None
         self._decoder: _VideoVAEDecoder | _DiffusionVideoDecoder | None = None
 
@@ -479,12 +558,15 @@ class VideoDecoder:
             if not path.exists():
                 raise FileNotFoundError(f"{path} — the diffusion video decoder ships with LTX 2.5 packs only")
             decoder = load_diffusion_decoder(path)
-            decoder.set_dtype(mx.bfloat16)
+            decoder.set_dtype(self.dtype)
+            itemsize = self.dtype.size
+            # The pack stores the decoder in bf16; an fp32 run (HDR) holds twice the file size.
             self._decoder = _DiffusionVideoDecoder(
                 decoder,
-                weight_bytes=_diffvae_weight_bytes(path),
+                weight_bytes=_diffvae_weight_bytes(path) * itemsize // 2,
                 tile_override=self.diffvae_tile,
                 verbose=self.verbose,
+                itemsize=itemsize,
             )
             aggressive_cleanup()
             return self._decoder
@@ -507,24 +589,101 @@ class VideoDecoder:
         audio_path: str | None = None,
         *,
         seed: int = 0,
+        keyframes: DecodeKeyframes | None = None,
     ) -> str:
         """Stream-decode the latent into an mp4 with optional audio mux.
 
         ``seed`` is forwarded to the loaded decoder; the conv decoder ignores
         it (deterministic), the diffusion decoder uses it to seed its noise draw.
+        ``keyframes`` is forwarded to the diffusion decoder only; the conv
+        decoder has no keyframe-aware path, so it warns and drops them.
         """
-        if self.verbose and self.video_decoder == "conv":
+        conv_verbose = self.verbose and self.video_decoder == "conv"
+        if conv_verbose:
             tiling = _compute_decode_tiling(video_latent.shape, frame_rate=frame_rate)
-            if tiling is not None and tiling.temporal_config is not None:
-                tc = tiling.temporal_config
+            summary = describe_decode_tiling(tiling) if tiling is not None else "untiled"
+            print(
+                f"[vae-decode tiling] {summary} est. {estimate_decode_peak_bytes(video_latent.shape, tiling) / 2**30:.1f} GB "
+                f"budget={decode_budget_bytes() / 2**30:.1f} GB",
+                file=sys.stderr,
+                flush=True,
+            )
+            mx.reset_peak_memory()
+        decoder = self.load()
+        if keyframes is not None and self.video_decoder != "diffusion":
+            if self.verbose:
                 print(
-                    f"[vae-decode tiled: tile_frames={tc.tile_size_in_frames} overlap={tc.tile_overlap_in_frames}]",
+                    "[vae-decode] keyframes are ignored by the conv decoder (use --video-decoder diffusion "
+                    "for the keyframe-aware decode)",
                     file=sys.stderr,
                     flush=True,
                 )
-        decoder = self.load()
-        decoder.decode_and_stream(video_latent, output_path, frame_rate=frame_rate, audio_path=audio_path, seed=seed)
+            keyframes = None
+        extra = {"keyframes": keyframes} if keyframes is not None else {}
+        decoder.decode_and_stream(
+            video_latent, output_path, frame_rate=frame_rate, audio_path=audio_path, seed=seed, **extra
+        )
+        if conv_verbose:
+            print(
+                f"[vae-decode tiling] peak Metal memory {mx.get_peak_memory() / 2**30:.2f} GB",
+                file=sys.stderr,
+                flush=True,
+            )
         return output_path
+
+    def iter_frames(
+        self,
+        video_latent: mx.array,
+        *,
+        seed: int,
+        keyframes: DecodeKeyframes | None = None,
+    ) -> Iterator[np.ndarray]:
+        """Yield decoded chunks as ``(F, H, W, 3)`` float32 arrays in ``[0, 1]`` (diffusion decoder only).
+
+        Raises:
+            ValueError: the conv decoder is selected (no chunk iterator).
+        """
+        if self.video_decoder != "diffusion":
+            raise ValueError("iter_frames requires video_decoder='diffusion'")
+        decoder = self.load()
+        planes = keyframes.num_planes if keyframes is not None else 0
+        tiling = decoder.resolve_tiling(tuple(video_latent.shape), keyframe_planes=planes)
+        with decode_cache_limit():
+            for chunk in decoder._decoder.tiled_decode(video_latent, tiling, seed=seed, keyframes=keyframes):
+                pixels = mx.clip((chunk.astype(mx.float32) + 1.0) / 2.0, 0.0, 1.0)
+                pixels = mx.transpose(pixels[0], (1, 2, 3, 0))
+                mx.eval(pixels)
+                frames = np.array(pixels)
+                del pixels, chunk
+                aggressive_cleanup()
+                yield frames
+
+    def decode_single_frame(self, latent: mx.array, *, seed: int = 0) -> mx.array:
+        """Decode a single-frame latent as its own one-frame clip (upstream ``iter_decoded_single_frames``).
+
+        Used by the DFR spatial epilogue to re-decode each carried keyframe plane before
+        Lanczos-upsampling and re-encoding it. ``seed`` only affects the diffusion decoder's
+        noise draw; the conv decoder is deterministic and ignores it.
+
+        Args:
+            latent: ``(1, C, 1, H, W)`` normalised latent, PyTorch layout.
+            seed: Noise seed for the diffusion decoder.
+
+        Returns:
+            ``(1, H*32, W*32, 3)`` float32 pixels in ``[0, 1]``.
+
+        Raises:
+            ValueError: ``latent`` is not a single-frame ``(B, C, 1, H, W)`` tensor.
+        """
+        if latent.ndim != 5 or latent.shape[2] != 1:
+            raise ValueError(f"decode_single_frame expects (B, C, 1, H, W) latents, got {tuple(latent.shape)}")
+        decoder = self.load()
+        if self.video_decoder == "diffusion":
+            pixels = decoder._decoder.decode(latent, seed=seed)
+        else:
+            pixels = decoder.decode(latent)
+        pixels = mx.clip((pixels.astype(mx.float32) + 1.0) / 2.0, 0.0, 1.0)
+        return pixels.transpose(0, 2, 3, 4, 1)[:, 0]
 
 
 class AudioDecoder:
@@ -692,6 +851,27 @@ def snap_frames_to_grid(frames: int, time_scale: int = 8) -> int:
     if frames < 1:
         raise ValueError(f"frames must be >= 1, got {frames}")
     return ((frames - 1) // time_scale) * time_scale + 1
+
+
+def snap_num_frames(num_frames: int, time_scale: int = 8) -> int:
+    """Floor a requested frame count to the causal grid, warning when it changes.
+
+    The video latent of ``num_frames`` frames covers only ``snap_frames_to_grid(num_frames)``
+    decoded frames, so every size derived from the clip (audio tokens, conditioning windows)
+    must use the snapped count or the audio outlasts the video. Mirrors upstream v1.4.0, which
+    floors the target to the causal grid with a warning before sizing any latent.
+
+    Args:
+        num_frames: Requested pixel frame count.
+        time_scale: Temporal grid scale factor (default 8 for LTX-2).
+
+    Returns:
+        The frame count on the ``k * time_scale + 1`` grid.
+    """
+    snapped = snap_frames_to_grid(num_frames, time_scale)
+    if snapped != num_frames:
+        logger.warning("Target %d pixel frames floors to %d on the causal grid", num_frames, snapped)
+    return snapped
 
 
 def seconds_to_clamped_num_frames(

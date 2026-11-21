@@ -1,15 +1,15 @@
 """Command-line interface for ltx-2-mlx.
 
 Usage:
-    ltx-2-mlx generate --prompt "a cat walking" --output out.mp4
-    ltx-2-mlx generate --prompt "animate this" --image photo.jpg -o anim.mp4
-    ltx-2-mlx generate --prompt "a scene" --two-stage -o hires.mp4
-    ltx-2-mlx generate --prompt "a scene" --two-stages-hq --stage1-steps 20 -o hq.mp4
-    ltx-2-mlx a2v --prompt "music video" --audio music.wav -o a2v.mp4
+    ltx-2-mlx generate --prompt "a cat walking" --distilled -f 97 --frame-rate 24 --output out.mp4
+    ltx-2-mlx generate --prompt "animate this" --image photo.jpg --two-stage -f 97 --frame-rate 24 -o anim.mp4
+    ltx-2-mlx generate --prompt "a scene" --two-stage -f 97 --frame-rate 24 -o hires.mp4
+    ltx-2-mlx generate --prompt "a scene" --two-stages-hq --stage1-steps 20 -f 97 --frame-rate 24 -o hq.mp4
+    ltx-2-mlx a2v --prompt "music video" --audio music.wav --frame-rate 24 -o a2v.mp4
     ltx-2-mlx retake --prompt "new scene" --video source.mp4 --start 1 --end 3 -o retake.mp4
     ltx-2-mlx extend --prompt "continue" --video source.mp4 --extend-frames 2 -o extended.mp4
-    ltx-2-mlx keyframe --prompt "transition" --start img1.png --end img2.png -o kf.mp4
-    ltx-2-mlx ic-lora --prompt "scene" --lora lora.safetensors 1.0 --video-conditioning depth.mp4 1.0 -o out.mp4
+    ltx-2-mlx ic-lora --prompt "scene" --lora lora.safetensors 1.0 --video-conditioning depth.mp4 1.0 \\
+        --frame-rate 24 -o out.mp4
     ltx-2-mlx enhance --prompt "a cat walking" --mode t2v
     ltx-2-mlx info --model /path/to/model
     ltx-2-mlx train --config training_config.yaml
@@ -22,13 +22,16 @@ Lightricks LTX-2.5 files, an MLX pack directory, or a Hugging Face repo id.
 from __future__ import annotations
 
 import argparse
+import enum
 import os
 import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ltx_pipelines_mlx.dfr import DEFAULT_DETAILING_LORA
 from ltx_pipelines_mlx.utils.blocks import VIDEO_DECODER_CHOICES
+from ltx_pipelines_mlx.utils.hdr_media import EXRColorSpace
 from ltx_pipelines_mlx.utils.stepwise import DEFAULT_PREVIEW_FRAMES
 
 if TYPE_CHECKING:
@@ -36,6 +39,26 @@ if TYPE_CHECKING:
 
 MODEL_ENV = "LTX_MODEL"
 MODEL_HELP = "official LTX-2.5 files directory, MLX pack directory or Hugging Face repo id"
+
+
+class HDRInputColorSpace(enum.StrEnum):
+    """``hdr-ic-lora --input-colorspace`` values (upstream ``HDRICLoraInputColorSpace``)."""
+
+    SRGB_GAMMA = "srgb_gamma"
+    SRGB = "srgb"
+    ACESCG = "acescg"
+    ACESCCT = "acescct"
+
+
+def _parse_exr_colorspace(value: str) -> EXRColorSpace:
+    try:
+        return EXRColorSpace(value.lower())
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid --exr-colorspace {value!r}; choose from {', '.join(cs.value for cs in EXRColorSpace)}"
+        ) from None
+
+
 DEFAULT_GEMMA = "mlx-community/gemma-3-12b-it-4bit"
 
 
@@ -178,13 +201,118 @@ def _build_tile_count_config(args: argparse.Namespace):
     )
 
 
-def _add_generation_args(parser: argparse.ArgumentParser, *, frames_default: int | None = 97) -> None:
+def _add_negative_prompt_arg(parser: argparse.ArgumentParser, *, rejected_by: str | None = "--distilled") -> None:
+    """Add ``--negative-prompt`` (CFG pipelines only).
+
+    Args:
+        parser: Subcommand parser.
+        rejected_by: The distilled mode flag(s) of this subcommand that refuse it, or ``None``
+            when the subcommand has no distilled mode.
+    """
+    tail = "CFG pipelines only." if rejected_by is None else f"CFG pipelines only: rejected by {rejected_by}."
+    parser.add_argument(
+        "--negative-prompt",
+        default=None,
+        help=(
+            "Negative prompt for CFG: what should not appear in the video. Default: the upstream "
+            "DEFAULT_NEGATIVE_PROMPT (common artifacts and quality issues). An empty string "
+            f'encodes "" verbatim. {tail}'
+        ),
+    )
+
+
+def _add_nag_args(parser: argparse.ArgumentParser) -> None:
+    """Add the NAG flags (``generate --distilled`` / ``--dfr``)."""
+    parser.add_argument(
+        "--nag",
+        action="store_true",
+        help=(
+            "[experimental] Normalized Attention Guidance: apply --negative-prompt on --distilled / --dfr, which "
+            "have no CFG. The negative prompt acts inside the text cross-attentions (video and audio) instead of "
+            "through an unconditional pass: a few percent per step instead of 2x. Requires --negative-prompt."
+        ),
+    )
+    parser.add_argument(
+        "--nag-scale",
+        type=float,
+        default=None,
+        help="NAG extrapolation factor, >= 1 (1 = no effect). Default: 11.0 (kijai's LTX2_NAG node).",
+    )
+    parser.add_argument(
+        "--nag-alpha",
+        type=float,
+        default=None,
+        help="NAG blend of the guided output with the plain one, in [0, 1]. Default: 0.25.",
+    )
+    parser.add_argument(
+        "--nag-tau",
+        type=float,
+        default=None,
+        help="NAG clip on how far the guided output's L1 norm may grow over the plain one's. Default: 2.5.",
+    )
+    parser.add_argument(
+        "--nag-video-only",
+        action="store_true",
+        help="Guide only the video cross-attention (attn2); leave the audio one (audio_attn2) unguided.",
+    )
+
+
+def _build_nag_config(args: argparse.Namespace):
+    """Validate the NAG flags of ``generate`` and build its ``NAGConfig`` (``None`` without ``--nag``)."""
+    tuning = {
+        "--nag-scale": args.nag_scale,
+        "--nag-alpha": args.nag_alpha,
+        "--nag-tau": args.nag_tau,
+        "--nag-video-only": args.nag_video_only or None,
+    }
+    if not args.nag:
+        given = [flag for flag, value in tuning.items() if value is not None]
+        if given:
+            raise SystemExit(f"{', '.join(given)} only apply with --nag.")
+        return None
+    if not (args.distilled or args.dfr):
+        raise SystemExit(
+            "--nag applies to --distilled and --dfr (no CFG). The CFG modes use --negative-prompt through CFG."
+        )
+    if args.negative_prompt is None:
+        raise SystemExit("--nag needs --negative-prompt: NAG guides away from that prompt.")
+    from ltx_core_mlx.guidance.nag import NAGConfig
+
+    overrides = {"scale": args.nag_scale, "alpha": args.nag_alpha, "tau": args.nag_tau}
+    return NAGConfig(**{k: v for k, v in overrides.items() if v is not None}, audio=not args.nag_video_only)
+
+
+def _add_teacache_args(parser: argparse.ArgumentParser) -> None:
+    """Add the TeaCache stage-1 flags (``generate`` two-stage modes and ``a2v``)."""
+    parser.add_argument(
+        "--enable-teacache",
+        action="store_true",
+        help=(
+            "generate --two-stage / --two-stages-hq and a2v (not --distilled / --dfr) only (LTX-2.3 packs): enable "
+            "TeaCache stage-1 acceleration (opt-in, ~1.46x speedup on Euler at default "
+            "thresh; see CLAUDE.md)"
+        ),
+    )
+    parser.add_argument(
+        "--teacache-thresh",
+        type=float,
+        default=None,
+        help=(
+            "Override TeaCache rel_l1_thresh (default 0.5 on --two-stage and a2v, 1.0 on --two-stages-hq; "
+            "higher = more skipping = faster but lossier). Ignored unless --enable-teacache is set."
+        ),
+    )
+
+
+def _add_generation_args(
+    parser: argparse.ArgumentParser, *, frames_default: int | None = 97, modality_tiling: bool = True
+) -> None:
     """Add generation-specific arguments (dimensions, steps) on top of base args.
 
     ``frames_default=None`` (used by the ``generate`` subparser only) leaves
     ``--frames`` unset so the auto-duration collapse logic in
     ``_resolve_num_frames_arg`` can distinguish "not given" from an explicit
-    value. Other subcommands (``a2v``, ``keyframe``, ``ic-lora``, ...) keep
+    value. Other subcommands (``a2v``, ``ic-lora``, ...) keep
     their historical ``97`` default.
     """
     _add_base_args(parser)
@@ -214,35 +342,36 @@ def _add_generation_args(parser: argparse.ArgumentParser, *, frames_default: int
             "LTX-2.3 was trained at 24; values far from that drift out of distribution."
         ),
     )
-    parser.add_argument(
-        "--tile-frames",
-        type=int,
-        default=1,
-        help=(
-            "Number of temporal tiles for modality tiling (default: 1 = no tiling). "
-            "Each tile is denoised independently and blended back. Trades wall-clock "
-            "for peak memory. Combine with --low-ram for max savings."
-        ),
-    )
-    parser.add_argument(
-        "--tile-spatial",
-        type=int,
-        default=1,
-        help=(
-            "Number of spatial tiles per axis (height and width). 2 = 2x2 = 4 spatial "
-            "tiles. Combined with --tile-frames N gives N*S*S tiles total. Default: 1."
-        ),
-    )
-    parser.add_argument(
-        "--tile-overlap",
-        type=int,
-        default=2,
-        help=(
-            "Token-grid overlap between adjacent tiles (default: 2). Higher overlap "
-            "= smoother blend but more redundant compute. Ignored when both "
-            "--tile-frames and --tile-spatial are 1."
-        ),
-    )
+    if modality_tiling:
+        parser.add_argument(
+            "--tile-frames",
+            type=int,
+            default=1,
+            help=(
+                "Number of temporal tiles for modality tiling (default: 1 = no tiling). "
+                "Each tile is denoised independently and blended back. Trades wall-clock "
+                "for peak memory. Combine with --low-ram for max savings."
+            ),
+        )
+        parser.add_argument(
+            "--tile-spatial",
+            type=int,
+            default=1,
+            help=(
+                "Number of spatial tiles per axis (height and width). 2 = 2x2 = 4 spatial "
+                "tiles. Combined with --tile-frames N gives N*S*S tiles total. Default: 1."
+            ),
+        )
+        parser.add_argument(
+            "--tile-overlap",
+            type=int,
+            default=2,
+            help=(
+                "Token-grid overlap between adjacent tiles (default: 2). Higher overlap "
+                "= smoother blend but more redundant compute. Ignored when both "
+                "--tile-frames and --tile-spatial are 1."
+            ),
+        )
     parser.add_argument(
         "--low-ram",
         action="store_true",
@@ -251,8 +380,8 @@ def _add_generation_args(parser: argparse.ArgumentParser, *, frames_default: int
             "mx.compile + per-block sync + Metal heap release. Cuts "
             "transformer peak Metal ~75%% (e.g. q8 ~10-12 GB -> ~2.8 GB). "
             "Targets 16 GB Macs (q8) and 32 GB Macs (bf16). Supported "
-            "on generate (one-stage / --two-stage / --two-stages-hq), a2v, "
-            "keyframe, ic-lora, retake, and extend. Compatible with generate's --lora flag "
+            "on every generate mode (incl. --distilled and --dfr), a2v, ic-lora, "
+            "hdr-ic-lora, lipdub, retake, and extend. Compatible with generate's --lora flag "
             "via per-block BlockLoraSource bind-time fusion. Two-stage at "
             "LoRA strength 1.0 swaps to the pre-fused "
             "transformer-distilled.safetensors at the stage 1->2 transition; "
@@ -421,6 +550,10 @@ _RETAKE_COST_EPILOG = (
     "every pass, so retaking 1 latent frame of a 10 s clip costs the same as retaking all of it. "
     "An [estimate] line on stderr states the work before step 1 and a time projection after it."
 )
+_EXTEND_COST_EPILOG = (
+    _RETAKE_COST_EPILOG + " extend --distilled is the exception: it denoises only the new window (the last 25 source "
+    "frames + the appended ones)."
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -435,14 +568,14 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 examples:
-  ltx-2-mlx generate --prompt "a sunset" --output sunset.mp4
-  ltx-2-mlx generate --prompt "animate" --image photo.jpg -o anim.mp4
-  ltx-2-mlx generate --prompt "a scene" --two-stage -o hires.mp4
-  ltx-2-mlx a2v --prompt "music video" --audio music.wav -o a2v.mp4
+  ltx-2-mlx generate --prompt "a sunset" --distilled -f 97 --frame-rate 24 --output sunset.mp4
+  ltx-2-mlx generate --prompt "animate" --image photo.jpg --two-stage -f 97 --frame-rate 24 -o anim.mp4
+  ltx-2-mlx generate --prompt "a scene" --two-stage -f 97 --frame-rate 24 -o hires.mp4
+  ltx-2-mlx generate --prompt "a vlogger talking" --distilled --nag --negative-prompt "microphone" -f 97 --frame-rate 24 -o nag.mp4
+  ltx-2-mlx a2v --prompt "music video" --audio music.wav --frame-rate 24 -o a2v.mp4
   ltx-2-mlx retake --prompt "new scene" --video source.mp4 --start 1 --end 3 -o out.mp4
   ltx-2-mlx extend --prompt "continue" --video source.mp4 --extend-frames 2 -o out.mp4
-  ltx-2-mlx keyframe --prompt "transition" --start img1.png --end img2.png -o out.mp4
-  ltx-2-mlx ic-lora --prompt "scene" --lora lora.safetensors 1.0 --video-conditioning depth.mp4 1.0 -o out.mp4
+  ltx-2-mlx ic-lora --prompt "scene" --lora lora.safetensors 1.0 --video-conditioning depth.mp4 1.0 --frame-rate 24 -o out.mp4
   ltx-2-mlx enhance --prompt "a cat walking" --mode t2v
   ltx-2-mlx info --model /path/to/model
 """,
@@ -519,12 +652,15 @@ examples:
         default=None,
         metavar="ARG",
         help=(
-            "Reference image for I2V. Form: PATH [FRAME_IDX STRENGTH [CRF]]. "
+            "Reference image for I2V. Form: PATH [FRAME_IDX STRENGTH [BINDING] [CRF]]. "
             "PATH alone defaults to FRAME_IDX=0 STRENGTH=1.0 (legacy single-image I2V). "
             "Repeatable to anchor multiple frames (e.g. --image foo.jpg 0 1.0 "
             "--image foo.jpg 96 1.0 to anchor both ends and preserve identity). "
-            "FRAME_IDX is the pixel frame index (0-based); 0 replaces the first latent "
-            "frame directly, others guide via VideoConditionByKeyframeIndex. "
+            "FRAME_IDX is the pixel frame index (0-based). "
+            "BINDING is auto (default when omitted: FRAME_IDX 0 replaces the first latent, later frames guide), replace (pins the still on a causal latent start: pixel frame 0 or 1 + 8 * k) or guide (a keyframe at any pixel frame); with one trailing token, a binding keyword selects BINDING and an integer selects CRF. "
+            "FRAME_IDX may be 'last' or negative (counted from the end), so an end "
+            "anchor follows the frame count --auto-duration picks. "
+            "CRF (0 = no re-compression) defaults to the model's: 33 before LTX-2.4, 18 from 2.4. "
             "Mirrors upstream LTX_2_3 --image."
         ),
     )
@@ -542,8 +678,9 @@ examples:
             "Form: TEXT [LEN_FRAMES] (LEN_FRAMES in latent frames; omit to auto-distribute "
             "evenly). Repeatable, in timeline order — e.g. --segment 'a red car' "
             "--segment 'a blue sky'. The global --prompt applies to all frames. "
-            "Works on all generate modes (video cross-attention); on CFG modes the mask "
-            "applies to the conditional pass only. Not compatible with modality tiling."
+            "Works on all generate modes (video and audio cross-attention, see "
+            "--relay-audio-strength); on CFG modes the masks apply to the conditional pass "
+            "only. Not compatible with modality tiling."
         ),
     )
     gen.add_argument(
@@ -558,17 +695,45 @@ examples:
         default=1.0,
         help="Prompt Relay penalty multiplier (higher = stricter segment isolation). Default: 1.0.",
     )
-    gen.add_argument("--steps", type=int, default=None, help="Denoising steps for one-stage (default: 8)")
+    gen.add_argument(
+        "--relay-audio-strength",
+        type=float,
+        default=None,
+        help=(
+            "Prompt Relay penalty multiplier on the audio->text cross-attention (audio_attn2), so each "
+            "segment's speech and sounds stay in its slice of the timeline. 0 = video-only relay. "
+            "Default: 1.0 on --distilled / --dfr (as the reference ComfyUI node), 0 on the CFG modes, "
+            "where it did not move the speech; set it to opt in there."
+        ),
+    )
+    gen.add_argument(
+        "--relay-audio-epsilon",
+        type=float,
+        default=None,
+        help="Prompt Relay falloff for the audio mask, in (0, 1). Default: --relay-epsilon.",
+    )
+    gen.add_argument("--steps", type=int, default=None, help="Denoising steps for one-stage (default: 30)")
     gen.add_argument(
         "--two-stage",
         action="store_true",
-        help="Two-stage pipeline: dev model + CFG at half-res, upscale, distilled LoRA refine (requires q8 model)",
+        help=(
+            "Two-stage pipeline: dev model + CFG at half-res, upscale, distilled LoRA refine "
+            "(needs a pack with the dev transformer and the distilled LoRA)"
+        ),
+    )
+    gen.add_argument(
+        "--refine-audio",
+        action="store_true",
+        help=(
+            "--two-stage only: denoise the audio in stage 2 with the video instead of keeping "
+            "the stage-1 audio (upstream refine_audio)"
+        ),
     )
     gen.add_argument(
         "--two-stages-hq",
         action="store_true",
         dest="two_stages_hq",
-        help="HQ two-stage pipeline (res_2s sampler for stage 1). Mirrors upstream TI2VidTwoStagesHQPipeline.",
+        help="HQ two-stage pipeline (res_2s sampler on both stages). Mirrors upstream TI2VidTwoStagesHQPipeline.",
     )
     gen.add_argument(
         "--distilled",
@@ -581,9 +746,64 @@ examples:
         dest="one_stage",
         help="Dev model + CFG one-stage at full target resolution (no upsampler, no stage 2). Mirrors upstream TI2VidOneStagePipeline. Higher quality than --distilled at small resolutions; slower than --two-stage at large.",
     )
+    gen.add_argument(
+        "--dfr",
+        action="store_true",
+        help=(
+            "[experimental] DFR (Diffusion Fidelity Rendering) base path, LTX 2.5 packs only: distilled "
+            "half-res stage with keyframe slots on a segment-aligned canvas, then a full-res detailing "
+            "stage with the official detailing IC-LoRA guided by the stage-1 latent. Mirrors upstream "
+            "DFRPipeline (see --spatial-upscalings / --temporal-upscalings). The detailing LoRA is a gated "
+            "HuggingFace repo: accept its licence on the model page once before the first run."
+        ),
+    )
+    gen.add_argument(
+        "--detailing-lora",
+        default=DEFAULT_DETAILING_LORA,
+        metavar="PATH_OR_REPO",
+        help=(
+            "Detailing IC-LoRA for --dfr (local .safetensors or HF repo id). Default: the official LTX-2.5 "
+            "detailing LoRA (Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler, gated: accept its licence "
+            "on HuggingFace once, or pass a local file)."
+        ),
+    )
+    gen.add_argument(
+        "--spatial-upscalings",
+        type=int,
+        choices=(1, 2),
+        default=1,
+        help=(
+            "DFR spatial epilogue: 1 = stage 2 at full resolution (default), 2 = stage 1 at H/4 and "
+            "stage 2 + temporal rounds at H/2, then a full-res detailing epilogue (Lanczos-upsampled "
+            "re-encoded keyframes, then a windowed denoise, one step then the rest, on one grid of spatial "
+            "tiles of at most 32 latent cells (1024 px) overlapping by 2). Dims are floored to multiples of "
+            "128 px, with a warning. --dfr only; not compatible with --segment or --tile-*."
+        ),
+    )
+    gen.add_argument(
+        "--temporal-upscalings",
+        type=int,
+        choices=(0, 1, 2),
+        default=0,
+        help=(
+            "DFR temporal x2 refine rounds: 0 = base fps, 1 = 2x frames and fps (2 tiles), "
+            "2 = 4x (4 tiles). --dfr only."
+        ),
+    )
+    gen.add_argument(
+        "--temporal-upsampler-path",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Temporal x2 latent upsampler for --temporal-upscalings (default: the pack's "
+            "temporal_upscaler_x2_v1_0.safetensors). --dfr only."
+        ),
+    )
     gen.add_argument("--stage1-steps", type=int, default=None, help="Stage 1 steps (default: 30 standard, 15 HQ)")
     gen.add_argument("--stage2-steps", type=int, default=None, help="Stage 2 steps (default: 3)")
     gen.add_argument("--cfg-scale", type=float, default=None, help="CFG guidance scale (default: 3.0)")
+    _add_negative_prompt_arg(gen, rejected_by="--distilled and --dfr unless --nag is set")
+    _add_nag_args(gen)
     gen.add_argument(
         "--stg-scale",
         type=float,
@@ -606,24 +826,7 @@ examples:
     gen.add_argument(
         "--distilled-lora-strength", type=float, default=1.0, help="Distilled LoRA strength for stage 2 (default: 1.0)"
     )
-    gen.add_argument(
-        "--enable-teacache",
-        action="store_true",
-        help=(
-            "Two-stage (--two-stage / --two-stages-hq) only: enable TeaCache stage-1 "
-            "acceleration (opt-in, ~1.46x speedup on Euler at default thresh; "
-            "see CLAUDE.md)"
-        ),
-    )
-    gen.add_argument(
-        "--teacache-thresh",
-        type=float,
-        default=None,
-        help=(
-            "Override TeaCache rel_l1_thresh (default 0.5; higher = more skipping = "
-            "faster but lossier). Ignored unless --enable-teacache is set."
-        ),
-    )
+    _add_teacache_args(gen)
     gen.add_argument("--enhance-prompt", action="store_true", help="Enhance prompt using Gemma before generation")
     gen.add_argument(
         "--lora",
@@ -638,14 +841,48 @@ examples:
 
     # --- a2v (Audio-to-Video) ---
     a2v = sub.add_parser("a2v", help="[beta] Generate video from audio + text prompt")
-    _add_generation_args(a2v)
+    _add_generation_args(a2v, modality_tiling=False)
+    _add_teacache_args(a2v)
     a2v.add_argument("--audio", "-a", required=True, help="Input audio file (WAV/MP3/etc.)")
     a2v.add_argument("--audio-start", type=float, default=0.0, help="Audio start time in seconds (default: 0)")
-    a2v.add_argument("--stage1-steps", type=int, default=None, help="Stage 1 steps (default: 30)")
-    a2v.add_argument("--stage2-steps", type=int, default=None, help="Stage 2 steps (default: 3)")
-    a2v.add_argument("--cfg-scale", type=float, default=None, help="CFG guidance scale (default: 3.0)")
     a2v.add_argument(
-        "--stg-scale", type=float, default=None, help="STG guidance scale (default: 1.0 — upstream LTX_2_3_PARAMS)"
+        "--distilled",
+        action="store_true",
+        help=(
+            "[experimental] Distilled two-stage A2V: the distilled model at half resolution, upscale, distilled "
+            "refine, no CFG, the input audio frozen in both stages. Mirrors Lightricks' "
+            "LTX-2.5_A2V_Two_Stage_Distilled ComfyUI workflow and costs a generate --distilled render. "
+            "With music or loud ambience, pass the isolated vocals."
+        ),
+    )
+    a2v.add_argument(
+        "--dfr",
+        action="store_true",
+        help=(
+            "[experimental] A2V on the DFR base path (LTX 2.5 packs): --distilled's frozen input audio, with "
+            "generate --dfr's keyframe canvas and full-resolution stage 2 with the detailing IC-LoRA (see "
+            "--detailing-lora). No temporal rounds or spatial epilogue."
+        ),
+    )
+    a2v.add_argument(
+        "--detailing-lora",
+        default=DEFAULT_DETAILING_LORA,
+        metavar="PATH_OR_REPO",
+        help="Detailing IC-LoRA for a2v --dfr (local .safetensors or HF repo id; default: the official, gated LoRA).",
+    )
+    a2v.add_argument(
+        "--stage1-steps", type=int, default=None, help="Stage 1 steps (default: 30; with --distilled / --dfr: 8)"
+    )
+    a2v.add_argument("--stage2-steps", type=int, default=None, help="Stage 2 steps (default: 3)")
+    a2v.add_argument(
+        "--cfg-scale", type=float, default=None, help="CFG guidance scale (default: 3.0; rejected by --distilled)"
+    )
+    _add_negative_prompt_arg(a2v)
+    a2v.add_argument(
+        "--stg-scale",
+        type=float,
+        default=None,
+        help="STG guidance scale (default: 1.0 — upstream LTX_2_3_PARAMS; rejected by --distilled)",
     )
     a2v.add_argument(
         "--image",
@@ -656,9 +893,11 @@ examples:
         default=None,
         metavar="ARG",
         help=(
-            "Reference image for I2V. Form: PATH [FRAME_IDX STRENGTH [CRF]]. "
+            "Reference image for I2V. Form: PATH [FRAME_IDX STRENGTH [BINDING] [CRF]]. "
             "Repeatable to anchor multiple frames. PATH alone defaults to "
-            "FRAME_IDX=0 STRENGTH=1.0 (legacy single-image)."
+            "FRAME_IDX=0 STRENGTH=1.0 (legacy single-image). "
+            "BINDING is auto (default when omitted: FRAME_IDX 0 replaces the first latent, later frames guide), replace (pins the still on a causal latent start: pixel frame 0 or 1 + 8 * k) or guide (a keyframe at any pixel frame); with one trailing token, a binding keyword selects BINDING and an integer selects CRF. "
+            "CRF (0 = no re-compression) defaults to the model's: 33 before LTX-2.4, 18 from 2.4."
         ),
     )
 
@@ -672,10 +911,30 @@ examples:
     ret.add_argument("--video", "-v", required=True, help="Source video file")
     ret.add_argument("--start", type=int, required=True, help="Start latent frame index (inclusive)")
     ret.add_argument("--end", type=int, required=True, help="End latent frame index (exclusive)")
-    ret.add_argument("--steps", type=int, default=None, help="Denoising steps (default: 30)")
-    ret.add_argument("--cfg-scale", type=float, default=None, help="CFG guidance scale (default: 3.0)")
     ret.add_argument(
-        "--stg-scale", type=float, default=None, help="STG guidance scale (default: 1.0 — upstream LTX_2_3_PARAMS)"
+        "--distilled",
+        action="store_true",
+        help=(
+            "[experimental] Retake with the distilled model: the 8-step distilled sigma table, one forward per "
+            "step, no CFG (upstream RetakePipeline's default mode). --cfg-scale, --stg-scale and "
+            "--negative-prompt are rejected."
+        ),
+    )
+    ret.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        help="Denoising steps (default: 30; with --distilled: 8, the full distilled table)",
+    )
+    ret.add_argument(
+        "--cfg-scale", type=float, default=None, help="CFG guidance scale (default: 3.0; rejected by --distilled)"
+    )
+    _add_negative_prompt_arg(ret)
+    ret.add_argument(
+        "--stg-scale",
+        type=float,
+        default=None,
+        help="STG guidance scale (default: 1.0 — upstream LTX_2_3_PARAMS; rejected by --distilled)",
     )
     ret.add_argument("--no-regen-audio", action="store_true", help="Preserve original audio (don't regenerate)")
     ret.add_argument(
@@ -688,7 +947,7 @@ examples:
     ext = sub.add_parser(
         "extend",
         help="[beta] Add frames before or after an existing video",
-        epilog=_RETAKE_COST_EPILOG,
+        epilog=_EXTEND_COST_EPILOG,
     )
     _add_base_args(ext)
     ext.add_argument("--video", "-v", required=True, help="Source video file")
@@ -699,48 +958,47 @@ examples:
         action="store_true",
         help="Stream transformer blocks from mmap'd safetensors (see generate --low-ram)",
     )
-    ext.add_argument("--steps", type=int, default=None, help="Denoising steps (default: 30)")
-    ext.add_argument("--cfg-scale", type=float, default=None, help="CFG guidance scale (default: 3.0)")
     ext.add_argument(
-        "--stg-scale", type=float, default=None, help="STG guidance scale (default: 1.0 — upstream LTX_2_3_PARAMS)"
+        "--distilled",
+        action="store_true",
+        help=(
+            "[experimental] Extend on the distilled two-stage path, no CFG: the source's last 25 frames are "
+            "pinned at the start of a new window that is generated like generate --distilled (half resolution, "
+            "upscale, refine), as upstream continues a video chunk by chunk. Cost follows the new window, not the "
+            "source length. --direction after only; --steps, --cfg-scale, --stg-scale and --negative-prompt are "
+            "rejected."
+        ),
     )
-
-    # --- keyframe ---
-    kf = sub.add_parser("keyframe", help="Interpolate between keyframe images")
-    _add_generation_args(kf)
-    kf.add_argument("--start", required=True, help="Start keyframe image path")
-    kf.add_argument("--end", required=True, help="End keyframe image path")
-    kf.add_argument(
-        "--start-strength",
-        type=float,
-        default=1.0,
-        help="Start keyframe conditioning strength in [0, 1] (default: 1.0 — upstream-iso)",
-    )
-    kf.add_argument(
-        "--end-strength",
-        type=float,
-        default=1.0,
-        help="End keyframe conditioning strength in [0, 1] (default: 1.0 — upstream-iso). Lower values give the prompt more freedom to diverge from the end fixture.",
-    )
-    kf.add_argument("--stage1-steps", type=int, default=None, help="Stage 1 denoising steps")
-    kf.add_argument("--stage2-steps", type=int, default=None, help="Stage 2 denoising steps")
-    kf.add_argument("--cfg-scale", type=float, default=None, help="Override CFG scale (default: 3.0 video, 7.0 audio)")
-    kf.add_argument("--stg-scale", type=float, default=None, help="Override STG scale (default: 1.0)")
-    kf.add_argument(
-        "--dev-transformer",
+    ext.add_argument(
+        "--image",
+        "-i",
+        action=_ImageAction,
+        nargs="+",
+        dest="images",
         default=None,
-        help="Dev (non-distilled) transformer filename for higher quality stage 1 (e.g. transformer-dev.safetensors)",
+        metavar="ARG",
+        help=(
+            "[--distilled only] Image anchor for the new frames. Form: PATH [FRAME_IDX STRENGTH [BINDING] [CRF]], repeatable, "
+            "as generate --distilled --image. FRAME_IDX counts the appended frames only: 0 is the first new frame, "
+            "'last' or -1 the last one (8 x --extend-frames new frames). Every anchor is a guide "
+            "(VideoConditionByKeyframeIndex), applied in both stages; BINDING replace is refused off frame 0. PATH alone means FRAME_IDX=0 STRENGTH=1.0."
+        ),
     )
-    kf.add_argument(
-        "--distilled-lora",
+    ext.add_argument("--steps", type=int, default=None, help="Denoising steps (default: 30; rejected by --distilled)")
+    ext.add_argument(
+        "--cfg-scale", type=float, default=None, help="CFG guidance scale (default: 3.0; rejected by --distilled)"
+    )
+    _add_negative_prompt_arg(ext)
+    ext.add_argument(
+        "--stg-scale",
+        type=float,
         default=None,
-        help="Distilled LoRA filename for stage 2 refinement (e.g. ltx-2.3-22b-distilled-lora-384.safetensors)",
+        help="STG guidance scale (default: 1.0 — upstream LTX_2_3_PARAMS; rejected by --distilled)",
     )
-    kf.add_argument("--lora-strength", type=float, default=1.0, help="Distilled LoRA strength (default: 1.0)")
 
     # --- ic-lora ---
     ic = sub.add_parser("ic-lora", help="Generate video with IC-LoRA control conditioning")
-    _add_generation_args(ic)
+    _add_generation_args(ic, modality_tiling=False)
     ic.add_argument(
         "--lora",
         action="append",
@@ -769,7 +1027,11 @@ examples:
         dest="images",
         default=None,
         metavar="ARG",
-        help=("Reference image for I2V. Form: PATH [FRAME_IDX STRENGTH [CRF]]. Repeatable to anchor multiple frames."),
+        help=(
+            "Reference image for I2V. Form: PATH [FRAME_IDX STRENGTH [BINDING] [CRF]]. Repeatable to anchor "
+            "multiple frames. BINDING is auto (default when omitted: FRAME_IDX 0 replaces the first latent, later frames guide), replace (pins the still on a causal latent start: pixel frame 0 or 1 + 8 * k) or guide (a keyframe at any pixel frame); with one trailing token, a binding keyword selects BINDING and an integer selects CRF. "
+            "CRF (0 = no re-compression) defaults to the model's: 33 before LTX-2.4, 18 from 2.4."
+        ),
     )
     ic.add_argument("--stage1-steps", type=int, default=None, help="Stage 1 denoising steps")
     ic.add_argument("--stage2-steps", type=int, default=None, help="Stage 2 denoising steps")
@@ -818,7 +1080,7 @@ examples:
         help=(
             "Dev (non-distilled) transformer filename. Enables dev mode: the "
             "distilled LoRA is fused alongside the IC-LoRA (Comfy IC-LoRA recipe). "
-            "e.g. transformer.safetensors in a dev model dir"
+            "e.g. transformer-dev.safetensors in the model dir"
         ),
     )
 
@@ -875,48 +1137,97 @@ examples:
     # --- hdr-ic-lora ---
     hdr = sub.add_parser(
         "hdr-ic-lora",
-        help="Generate HDR video via IC-LoRA with LogC3 inverse (saves SDR mp4 + .hdr.npz)",
+        help="[experimental] SDR-to-HDR IC-LoRA, single-stage ACEScct (LTX-2.5 packs only; HLG mp4 + EXR frames)",
     )
-    _add_generation_args(hdr)
     hdr.add_argument(
-        "--lora",
-        action="append",
-        nargs=2,
-        metavar=("PATH", "STRENGTH"),
+        "--input",
         required=True,
         help=(
-            "HDR IC-LoRA weights and strength (repeatable). PATH can be local .safetensors "
-            "or a HuggingFace repo ID (e.g. Lightricks/LTX-2.3-22b-IC-LoRA-HDR). "
-            "Auto-detects HDR transform from safetensors metadata."
+            "One input: MP4/MOV when --input-colorspace is srgb_gamma or srgb, or a directory of "
+            "*.exr frames when srgb, acescg, or acescct. "
+            "Output length matches the source (frame count must be 8k+1)."
         ),
     )
     hdr.add_argument(
-        "--video-conditioning",
-        action="append",
-        nargs=2,
-        metavar=("PATH", "STRENGTH"),
-        default=None,
-        help="Optional reference control video(s) and strength (repeatable). Pure T2V HDR if omitted.",
+        "--output-path",
+        "--output",
+        "-o",
+        dest="output_path",
+        required=True,
+        help="Path to the HLG master MP4 (EXR frames go beside it as <stem>_<exr-colorspace>_exr/).",
     )
     hdr.add_argument(
-        "--image",
-        "-i",
-        action=_ImageAction,
-        nargs="+",
-        dest="images",
-        default=None,
-        metavar="ARG",
-        help=("Reference image for I2V. Form: PATH [FRAME_IDX STRENGTH [CRF]]. Repeatable to anchor multiple frames."),
+        "--model", "-m", default=os.environ.get(MODEL_ENV), help=f"LTX-2.5 weights: {MODEL_HELP} (default: ${MODEL_ENV})"
     )
-    hdr.add_argument("--stage1-steps", type=int, default=None, help="Stage 1 denoising steps")
-    hdr.add_argument("--stage2-steps", type=int, default=None, help="Stage 2 denoising steps")
     hdr.add_argument(
-        "--conditioning-strength",
+        "--hdr-lora",
+        required=True,
+        help=(
+            "Local SDR-to-HDR IC-LoRA file ltx-2.5-22b-ic-lora-sdr-to-hdr-1.0.safetensors, downloaded from the "
+            "gated Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR. A repo id is refused: the repo also holds the "
+            "scene embeddings."
+        ),
+    )
+    hdr.add_argument(
+        "--text-embeddings",
+        required=True,
+        help=(
+            "Local .safetensors with video_context: ltx-2.5-22b-ic-lora-sdr-to-hdr-scene-emb.safetensors from the "
+            "same repo as --hdr-lora."
+        ),
+    )
+    hdr.add_argument(
+        "--input-colorspace",
+        default="srgb_gamma",
+        choices=[m.value for m in HDRInputColorSpace],
+        help=(
+            "Source encoding: srgb_gamma=display MP4/MOV (EOTF to ACEScct); "
+            "srgb=linear Rec.709 MP4/MOV or EXR directory; acescg/acescct=EXR directory. Default: srgb_gamma."
+        ),
+    )
+    hdr.add_argument(
+        "--exr-colorspace",
+        type=_parse_exr_colorspace,
+        default=EXRColorSpace.ACESCG,
+        choices=list(EXRColorSpace),
+        metavar="{srgb_linear,acescg,acescct}",
+        help=(
+            "Colour space of the EXR sidecar beside --output-path. acescg / srgb_linear write scene-linear; "
+            "acescct writes VAE log codes. HLG master is always BT.2020/HLG. Default: acescg."
+        ),
+    )
+    hdr.add_argument(
+        "--frame-rate",
         type=float,
-        default=1.0,
-        help="IC-LoRA conditioning attention strength 0.0-1.0 (default: 1.0)",
+        default=None,
+        help="Required for EXR-frame directories; must not be set for MP4/MOV (container fps).",
     )
-    hdr.add_argument("--skip-stage-2", action="store_true", help="Skip stage 2 upsampling (half resolution output)")
+    hdr.add_argument("--seed", "-s", type=int, default=-1, help="Random seed (-1 = random)")
+    hdr.add_argument(
+        "--high-quality",
+        action="store_true",
+        help="High-quality HDR mode: generate at 2x frame count internally and keep every other frame (~2x slower).",
+    )
+    hdr.add_argument(
+        "--no-keyframes",
+        action="store_true",
+        help=(
+            "Disable DFR-style seam keyframes (on by default: a generated HDR slot and a 1-frame SDR guide "
+            "on every canvas seam)."
+        ),
+    )
+    hdr.add_argument(
+        "--keyframe-strength",
+        type=float,
+        default=0.95,
+        help="Seam keyframe strength (ignored with --no-keyframes). Default: 0.95.",
+    )
+    hdr.add_argument("--quiet", "-q", action="store_true", help="Suppress progress output")
+    hdr.add_argument(
+        "--low-ram",
+        action="store_true",
+        help="Stream transformer blocks from mmap'd safetensors (see `generate --help`).",
+    )
 
     # --- enhance ---
     enh = sub.add_parser("enhance", help="Enhance a prompt using Gemma (no video generation)")
@@ -1033,7 +1344,6 @@ def main() -> None:
         "a2v": _cmd_a2v,
         "retake": _cmd_retake,
         "extend": _cmd_extend,
-        "keyframe": _cmd_keyframe,
         "ic-lora": _cmd_ic_lora,
         "lipdub": _cmd_lipdub,
         "hdr-ic-lora": _cmd_hdr_ic_lora,
@@ -1070,6 +1380,8 @@ def _cmd_generate(args: argparse.Namespace) -> None:
     # Fail fast on the diffusion decoder's preconditions: both would otherwise only
     # surface after the whole generation, at decode time.
     _require_diffusion_decoder_preconditions(args, args.model)
+    # NAG flags are validated (and NAGConfig built) before any model work, prompt enhancement included.
+    nag = _build_nag_config(args)
 
     prompt = _maybe_enhance_prompt(args)
 
@@ -1087,17 +1399,51 @@ def _cmd_generate(args: argparse.Namespace) -> None:
             segment_lengths=specified if any(length is not None for length in specified) else None,
             epsilon=args.relay_epsilon,
             strength=args.relay_strength,
+            audio_strength=args.relay_audio_strength,
+            audio_epsilon=args.relay_audio_epsilon,
         )
 
     if args.enable_teacache and not (args.two_stages_hq or args.two_stage):
         raise SystemExit(
-            "--enable-teacache requires --two-stage (or --two-stages-hq, but HQ is not yet "
-            "supported). The one-stage distilled path does not benefit from "
-            "TeaCache (only 8 denoising steps)."
+            "--enable-teacache requires --two-stage or --two-stages-hq. The other "
+            "generate modes do not support TeaCache."
         )
 
-    if sum(map(bool, (args.two_stages_hq, args.two_stage, args.distilled, args.one_stage))) > 1:
-        raise SystemExit("Choose at most one of --two-stage, --two-stages-hq, --distilled, --one-stage.")
+    if sum(map(bool, (args.two_stages_hq, args.two_stage, args.distilled, args.one_stage, args.dfr))) > 1:
+        raise SystemExit("Choose at most one of --two-stage, --two-stages-hq, --distilled, --one-stage, --dfr.")
+    if args.refine_audio and not args.two_stage:
+        raise SystemExit("--refine-audio requires --two-stage.")
+    if args.dfr:
+        if args.num_generated_keyframes:
+            raise SystemExit("--dfr places its keyframe slots from the canvas; drop --num-generated-keyframes.")
+        if args.enable_teacache:
+            raise SystemExit("--dfr runs the distilled flow; TeaCache does not apply.")
+        if args.cfg_scale is not None or args.stg_scale is not None:
+            raise SystemExit("--dfr runs the distilled flow (no CFG / STG); drop --cfg-scale / --stg-scale.")
+        if args.temporal_upscalings and relay is not None:
+            raise SystemExit("--temporal-upscalings does not support --segment (Prompt Relay).")
+        if args.temporal_upscalings and _build_tile_count_config(args) is not None:
+            raise SystemExit("--temporal-upscalings does not support --tile-frames / --tile-spatial.")
+        if args.spatial_upscalings == 2 and relay is not None:
+            raise SystemExit("--spatial-upscalings 2 does not support --segment (Prompt Relay).")
+        if args.spatial_upscalings == 2 and _build_tile_count_config(args) is not None:
+            raise SystemExit("--spatial-upscalings 2 does not support --tile-frames / --tile-spatial.")
+        if args.negative_prompt is not None and not args.nag:
+            raise SystemExit("--dfr runs the distilled flow (no CFG); drop --negative-prompt or add --nag.")
+    else:
+        if args.detailing_lora != DEFAULT_DETAILING_LORA:
+            raise SystemExit("--detailing-lora only applies with --dfr.")
+        if args.spatial_upscalings != 1:
+            raise SystemExit("--spatial-upscalings only applies with --dfr.")
+        if args.temporal_upscalings:
+            raise SystemExit("--temporal-upscalings only applies with --dfr.")
+        if args.temporal_upsampler_path is not None:
+            raise SystemExit("--temporal-upsampler-path only applies with --dfr.")
+    if args.distilled and args.negative_prompt is not None and not args.nag:
+        raise SystemExit(
+            "--distilled has no CFG; --negative-prompt requires --one-stage, --two-stage or --two-stages-hq, "
+            "or --nag (Normalized Attention Guidance)."
+        )
 
     if args.one_stage:
         from ltx_pipelines_mlx.ti2vid_one_stage import TI2VidOneStagePipeline
@@ -1143,6 +1489,59 @@ def _cmd_generate(args: argparse.Namespace) -> None:
             kwargs["stg_scale"] = args.stg_scale
         if relay is not None:
             kwargs["prompt_relay"] = relay
+        if args.negative_prompt is not None:
+            kwargs["negative_prompt"] = args.negative_prompt
+        pipe.generate_and_save(**kwargs)
+
+    elif args.dfr:
+        from ltx_pipelines_mlx.dfr import DFRPipeline
+
+        if not args.quiet:
+            print("Mode: DFR (half-res + keyframe slots -> detailing IC-LoRA at full res)")
+            print(f"  Model: {args.model}")
+            print(f"  Detailing LoRA: {args.detailing_lora}")
+            if args.spatial_upscalings == 2:
+                print("  Spatial upscalings: 2 (H/4 stage 1, H/2 stage 2 + rounds, full-res epilogue)")
+            if args.temporal_upscalings:
+                out_fps = args.frame_rate * 2**args.temporal_upscalings
+                print(f"  Temporal upscalings: {args.temporal_upscalings} ({out_fps:g} fps out)")
+
+        pipe = DFRPipeline(
+            model_dir=args.model,
+            gemma_model_id=args.gemma,
+            low_memory=True,
+            low_ram_streaming=getattr(args, "low_ram", False),
+            tile_count=_build_tile_count_config(args),
+            detailing_lora=args.detailing_lora,
+            spatial_upscalings=args.spatial_upscalings,
+            temporal_upscalings=args.temporal_upscalings,
+            temporal_upsampler_path=args.temporal_upsampler_path,
+        )
+        pipe.verbose = not args.quiet
+        pipe.stepwise = _build_stepwise(args)
+        pipe.generate_audio = not args.no_audio
+        pipe.video_decoder = args.video_decoder
+        pipe.diffvae_tile = tuple(args.diffvae_tile) if args.diffvae_tile else None
+        if lora_paths:
+            pipe._pending_loras = lora_paths
+        kwargs: dict = dict(
+            prompt=prompt,
+            output_path=args.output,
+            height=args.height,
+            width=args.width,
+            num_frames=_resolve_num_frames_arg(args),
+            frame_rate=args.frame_rate,
+            seed=args.seed,
+            images=args.images,
+        )
+        if args.stage1_steps is not None:
+            kwargs["stage1_steps"] = args.stage1_steps
+        if args.stage2_steps is not None:
+            kwargs["stage2_steps"] = args.stage2_steps
+        if relay is not None:
+            kwargs["prompt_relay"] = relay
+        if nag is not None:
+            kwargs.update(negative_prompt=args.negative_prompt, nag=nag)
         pipe.generate_and_save(**kwargs)
 
     elif args.distilled:
@@ -1183,6 +1582,8 @@ def _cmd_generate(args: argparse.Namespace) -> None:
             kwargs["stage2_steps"] = args.stage2_steps
         if relay is not None:
             kwargs["prompt_relay"] = relay
+        if nag is not None:
+            kwargs.update(negative_prompt=args.negative_prompt, nag=nag)
         pipe.generate_and_save(**kwargs)
 
     elif args.two_stages_hq or args.two_stage:
@@ -1244,16 +1645,21 @@ def _cmd_generate(args: argparse.Namespace) -> None:
                 kwargs["teacache_thresh"] = args.teacache_thresh
         if relay is not None:
             kwargs["prompt_relay"] = relay
+        if args.negative_prompt is not None:
+            kwargs["negative_prompt"] = args.negative_prompt
+        if args.refine_audio:
+            kwargs["refine_audio"] = True
         pipe.generate_and_save(**kwargs)
 
     else:
         raise SystemExit(
-            "generate requires one of --one-stage, --two-stage, --two-stages-hq, --distilled. "
+            "generate requires one of --one-stage, --two-stage, --two-stages-hq, --distilled, --dfr. "
             "Each maps to an upstream pipeline class:\n"
             "  --one-stage : TI2VidOneStagePipeline (dev + CFG, full target res)\n"
             "  --two-stage : TI2VidTwoStagesPipeline (dev + CFG, half-res + upscale, recommended)\n"
             "  --two-stages-hq        : TI2VidTwoStagesHQPipeline (res_2s + CFG, half-res + upscale)\n"
-            "  --distilled : DistilledPipeline (distilled half-res + upscale, fastest)"
+            "  --distilled : DistilledPipeline (distilled half-res + upscale, fastest)\n"
+            "  --dfr       : DFRPipeline (LTX 2.5 packs, detailing IC-LoRA at full res)"
         )
 
     _print_result(args.output, t0, args.quiet)
@@ -1268,10 +1674,35 @@ def _cmd_a2v(args: argparse.Namespace) -> None:
     """Generate video from audio + text prompt."""
     t0 = time.time()
 
-    from ltx_pipelines_mlx.a2vid_two_stage import A2VidPipelineTwoStage as PipeClass
+    pipe_kwargs: dict = {}
+    if args.distilled and args.dfr:
+        raise SystemExit("a2v takes --distilled or --dfr, not both.")
+    if not args.dfr and args.detailing_lora != DEFAULT_DETAILING_LORA:
+        raise SystemExit("--detailing-lora only applies with a2v --dfr.")
+    if args.distilled or args.dfr:
+        flag = "--dfr" if args.dfr else "--distilled"
+        if args.cfg_scale is not None or args.stg_scale is not None:
+            raise SystemExit(f"a2v {flag} runs the distilled flow (no CFG / STG); drop --cfg-scale / --stg-scale.")
+        if args.negative_prompt is not None:
+            raise SystemExit(f"a2v {flag} runs the distilled flow (no CFG); drop --negative-prompt.")
+        if args.enable_teacache:
+            raise SystemExit(f"a2v {flag} runs the distilled flow; TeaCache does not apply.")
+    if args.dfr:
+        from ltx_pipelines_mlx.a2vid_dfr import A2VidDFRPipeline as PipeClass
+
+        pipe_kwargs["detailing_lora"] = args.detailing_lora
+        mode_name = "Audio-to-Video (DFR base path, no CFG)"
+    elif args.distilled:
+        from ltx_pipelines_mlx.a2vid_distilled import A2VidDistilledPipeline as PipeClass
+
+        mode_name = "Audio-to-Video (distilled, no CFG)"
+    else:
+        from ltx_pipelines_mlx.a2vid_two_stage import A2VidPipelineTwoStage as PipeClass
+
+        mode_name = "Audio-to-Video (Euler + CFG)"
 
     if not args.quiet:
-        print("Mode: Audio-to-Video (Euler + CFG)")
+        print(f"Mode: {mode_name}")
         print(f"Audio: {args.audio}")
         print(f"  Model: {args.model}")
 
@@ -1279,6 +1710,7 @@ def _cmd_a2v(args: argparse.Namespace) -> None:
         model_dir=args.model,
         gemma_model_id=args.gemma,
         low_ram_streaming=getattr(args, "low_ram", False),
+        **pipe_kwargs,
     )
     pipe.verbose = not args.quiet
     pipe.stepwise = _build_stepwise(args)
@@ -1302,6 +1734,12 @@ def _cmd_a2v(args: argparse.Namespace) -> None:
         kwargs["cfg_scale"] = args.cfg_scale
     if args.stg_scale is not None:
         kwargs["stg_scale"] = args.stg_scale
+    if args.negative_prompt is not None:
+        kwargs["negative_prompt"] = args.negative_prompt
+    if args.enable_teacache:
+        kwargs["enable_teacache"] = True
+        if args.teacache_thresh is not None:
+            kwargs["teacache_thresh"] = args.teacache_thresh
     pipe.generate_and_save(**kwargs)
 
     _print_result(args.output, t0, args.quiet)
@@ -1316,16 +1754,25 @@ def _cmd_retake(args: argparse.Namespace) -> None:
     """Regenerate a time segment of an existing video."""
     t0 = time.time()
 
+    if args.distilled:
+        if args.cfg_scale is not None or args.stg_scale is not None:
+            raise SystemExit(
+                "retake --distilled runs the distilled flow (no CFG / STG); drop --cfg-scale / --stg-scale."
+            )
+        if args.negative_prompt is not None:
+            raise SystemExit("retake --distilled runs the distilled flow (no CFG); drop --negative-prompt.")
+
     from ltx_pipelines_mlx.retake import RetakePipeline
 
     if not args.quiet:
-        print("Mode: Retake")
+        print("Mode: Retake (distilled, no CFG)" if args.distilled else "Mode: Retake")
         print(f"Video: {args.video}, frames {args.start}-{args.end}")
 
     pipe = RetakePipeline(
         model_dir=args.model,
         gemma_model_id=args.gemma,
         low_ram_streaming=getattr(args, "low_ram", False),
+        distilled=args.distilled,
     )
     pipe.verbose = not args.quiet
     pipe.stepwise = _build_stepwise(args)
@@ -1343,6 +1790,8 @@ def _cmd_retake(args: argparse.Namespace) -> None:
         kwargs["cfg_scale"] = args.cfg_scale
     if args.stg_scale is not None:
         kwargs["stg_scale"] = args.stg_scale
+    if args.negative_prompt is not None:
+        kwargs["negative_prompt"] = args.negative_prompt
     video_latent, audio_latent = pipe.retake_from_video(**kwargs)
 
     _decode_and_save(pipe, video_latent, audio_latent, args)
@@ -1357,6 +1806,12 @@ def _cmd_retake(args: argparse.Namespace) -> None:
 def _cmd_extend(args: argparse.Namespace) -> None:
     """Add frames before or after an existing video."""
     t0 = time.time()
+
+    if args.distilled:
+        _cmd_extend_distilled(args, t0)
+        return
+    if args.images:
+        raise SystemExit("extend --image needs --distilled (the dev extend takes no image anchors).")
 
     from ltx_pipelines_mlx.retake import RetakePipeline
 
@@ -1384,76 +1839,47 @@ def _cmd_extend(args: argparse.Namespace) -> None:
         kwargs["cfg_scale"] = args.cfg_scale
     if args.stg_scale is not None:
         kwargs["stg_scale"] = args.stg_scale
+    if args.negative_prompt is not None:
+        kwargs["negative_prompt"] = args.negative_prompt
     video_latent, audio_latent = pipe.extend_from_video(**kwargs)
 
     _decode_and_save(pipe, video_latent, audio_latent, args)
     _print_result(args.output, t0, args.quiet)
 
 
-# =============================================================================
-# Keyframe interpolation
-# =============================================================================
+def _cmd_extend_distilled(args: argparse.Namespace, t0: float) -> None:
+    """``extend --distilled``: the flags are checked before anything is built."""
+    if args.cfg_scale is not None or args.stg_scale is not None:
+        raise SystemExit("extend --distilled runs the distilled flow (no CFG / STG); drop --cfg-scale / --stg-scale.")
+    if args.negative_prompt is not None:
+        raise SystemExit("extend --distilled runs the distilled flow (no CFG); drop --negative-prompt.")
+    if args.steps is not None:
+        raise SystemExit("extend --distilled runs the distilled tables (8 + 3 steps); drop --steps.")
+    if args.direction != "after":
+        raise SystemExit("extend --distilled appends after the source only; drop --direction before.")
 
-
-def _cmd_keyframe(args: argparse.Namespace) -> None:
-    """Interpolate between two keyframe images."""
-    t0 = time.time()
-
-    from ltx_pipelines_mlx.keyframe_interpolation import KeyframeInterpolationPipeline
+    from ltx_pipelines_mlx.extend_distilled import ExtendDistilledPipeline
 
     if not args.quiet:
-        print("Mode: Keyframe Interpolation (two-stage)")
-        print(f"Start: {args.start}, End: {args.end}")
+        print("Mode: Extend (after, distilled, no CFG)")
+        print(f"Video: {args.video}, +{args.extend_frames} latent frames")
 
-    last_pixel_frame = args.frames - 1
-
-    pipe = KeyframeInterpolationPipeline(
+    pipe = ExtendDistilledPipeline(
         model_dir=args.model,
         gemma_model_id=args.gemma,
         low_ram_streaming=getattr(args, "low_ram", False),
-        dev_transformer=args.dev_transformer,
-        distilled_lora=args.distilled_lora,
-        distilled_lora_strength=args.lora_strength,
     )
     pipe.verbose = not args.quiet
     pipe.stepwise = _build_stepwise(args)
-    # Build guider params (defaults match reference LTX_2_3_PARAMS)
-    from ltx_core_mlx.components.guiders import MultiModalGuiderParams
-
-    cfg = args.cfg_scale if args.cfg_scale is not None else 3.0
-    stg = args.stg_scale if args.stg_scale is not None else 1.0
-    video_gp = MultiModalGuiderParams(
-        cfg_scale=cfg,
-        stg_scale=stg,
-        rescale_scale=0.7,
-        modality_scale=3.0,
-        stg_blocks=[28],
-    )
-    audio_gp = MultiModalGuiderParams(
-        cfg_scale=7.0,
-        stg_scale=stg,
-        rescale_scale=0.7,
-        modality_scale=3.0,
-        stg_blocks=[28],
-    )
-
-    pipe.generate_and_save(
+    video_latent, audio_latent = pipe.extend_from_video(
         prompt=args.prompt,
-        output_path=args.output,
-        keyframe_images=[args.start, args.end],
-        keyframe_indices=[0, last_pixel_frame],
-        keyframe_strengths=[args.start_strength, args.end_strength],
-        height=args.height,
-        width=args.width,
-        num_frames=args.frames,
-        frame_rate=args.frame_rate,
+        video_path=args.video,
+        extend_frames=args.extend_frames,
         seed=args.seed,
-        stage1_steps=args.stage1_steps,
-        stage2_steps=args.stage2_steps,
-        cfg_scale=cfg,
-        video_guider_params=video_gp,
-        audio_guider_params=audio_gp,
+        images=args.images,
     )
+
+    _decode_and_save(pipe, video_latent, audio_latent, args)
     _print_result(args.output, t0, args.quiet)
 
 
@@ -1567,49 +1993,73 @@ def _cmd_lipdub(args: argparse.Namespace) -> None:
     _print_result(args.output, t0, args.quiet)
 
 
-def _cmd_hdr_ic_lora(args: argparse.Namespace) -> None:
-    """Generate HDR video via IC-LoRA + LogC3 inverse decompression."""
-    t0 = time.time()
+def _is_exr_dir(path: Path) -> bool:
+    """A directory that directly contains ``*.exr`` frames."""
+    return path.is_dir() and any(path.glob("*.exr"))
 
+
+def _resolve_hdr_input(args: argparse.Namespace) -> None:
+    """Map ``--input`` / ``--input-colorspace`` / ``--frame-rate`` to a VideoInput or EXRVideoInput.
+
+    Mirrors upstream ``_resolve_hdr_ic_lora_input`` (messages verbatim) and replaces ``args.input``.
+    """
+    from ltx_pipelines_mlx.utils.hdr_media import EXRVideoInput, VideoInput
+
+    path = Path(args.input).expanduser()
+    if not path.exists():
+        raise SystemExit(f"--input path does not exist: {path}")
+    cs = HDRInputColorSpace(args.input_colorspace)
+    fps = args.frame_rate
+
+    if not _is_exr_dir(path):
+        if path.suffix.lower() not in (".mp4", ".mov"):
+            raise SystemExit(f"expected an MP4/MOV file or a directory of *.exr frames; got {path}")
+        if cs not in (HDRInputColorSpace.SRGB_GAMMA, HDRInputColorSpace.SRGB):
+            raise SystemExit(f"--input-colorspace {cs.value} expects a directory of *.exr frames; got {path}")
+        if fps is not None:
+            raise SystemExit("--frame-rate is only valid for an EXR-frame folder")
+        args.input = VideoInput(path, gamma_encoded=cs is HDRInputColorSpace.SRGB_GAMMA)
+        return
+
+    exr_spaces = {
+        HDRInputColorSpace.SRGB: EXRColorSpace.SRGB_LINEAR,
+        HDRInputColorSpace.ACESCG: EXRColorSpace.ACESCG,
+        HDRInputColorSpace.ACESCCT: EXRColorSpace.ACESCCT,
+    }
+    if cs not in exr_spaces:
+        raise SystemExit(f"--input-colorspace {cs.value} expects an MP4/MOV file; got EXR frames at {path}")
+    if fps is None:
+        raise SystemExit("EXR-frame folder requires --frame-rate")
+    args.input = EXRVideoInput(path, color_space=exr_spaces[cs], frame_rate=fps)
+
+
+def _cmd_hdr_ic_lora(args: argparse.Namespace) -> None:
+    """Single-stage ACEScct SDR-to-HDR IC-LoRA (LTX-2.5 packs only)."""
+    t0 = time.time()
     from ltx_pipelines_mlx.hdr_ic_lora import HDRICLoraPipeline
 
-    lora_paths = [(path, float(strength)) for path, strength in args.lora]
-    video_conditioning = [(path, float(strength)) for path, strength in (args.video_conditioning or [])]
-
-    if not args.quiet:
-        mode_suffix = "T2V" if not video_conditioning else "V2V"
-        print(f"Mode: HDR IC-LoRA (two-stage, LogC3, {mode_suffix})")
-        for path, strength in lora_paths:
-            print(f"  LoRA: {path} (strength={strength})")
-        for path, strength in video_conditioning:
-            print(f"  Control: {path} (strength={strength})")
+    _resolve_hdr_input(args)
 
     pipe = HDRICLoraPipeline(
         model_dir=args.model,
-        lora_paths=lora_paths,
-        gemma_model_id=args.gemma,
-        low_memory=True,
-        low_ram_streaming=getattr(args, "low_ram", False),
+        hdr_lora=args.hdr_lora,
+        text_embeddings=args.text_embeddings,
+        low_ram_streaming=args.low_ram,
     )
     pipe.verbose = not args.quiet
-    pipe.stepwise = _build_stepwise(args)
-
-    pipe.generate_and_save(
-        prompt=args.prompt,
-        output_path=args.output,
-        video_conditioning=video_conditioning,
-        height=args.height,
-        width=args.width,
-        num_frames=args.frames,
-        frame_rate=args.frame_rate,
+    # The decoder block captured ``verbose`` at construction time.
+    pipe.video_decoder_block.verbose = pipe.verbose
+    exr_dir = pipe.generate_and_save(
+        args.input,
+        args.output_path,
+        exr_color_space=args.exr_colorspace,
         seed=args.seed,
-        stage1_steps=args.stage1_steps,
-        stage2_steps=args.stage2_steps,
-        images=args.images,
-        conditioning_attention_strength=args.conditioning_strength,
-        skip_stage_2=args.skip_stage_2,
+        high_quality_hdr=args.high_quality,
+        keyframe_strength=None if args.no_keyframes else args.keyframe_strength,
     )
-    _print_result(args.output, t0, args.quiet)
+    _print_result(args.output_path, t0, args.quiet)
+    if not args.quiet:
+        print(f"EXR frames: {exr_dir}")
 
 
 # =============================================================================

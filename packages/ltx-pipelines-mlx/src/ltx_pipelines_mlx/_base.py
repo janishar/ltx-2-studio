@@ -19,9 +19,12 @@ import mlx.core as mx
 
 from ltx_core_mlx.components.patchifiers import AudioPatchifier, VideoLatentPatchifier
 from ltx_core_mlx.conditioning.types.latent_cond import LatentState
+from ltx_core_mlx.guidance.nag import NAGConfig, NAGGuidance
+from ltx_core_mlx.loader.lora_adapters import lora_mode_from_env
 from ltx_core_mlx.model.audio_vae.audio_vae import AudioVAEDecoder
 from ltx_core_mlx.model.audio_vae.bwe import VocoderWithBWE
-from ltx_core_mlx.model.transformer.model import LTXModel, LTXModelConfig
+from ltx_core_mlx.model.transformer.model import LTXModel, LTXModelConfig, compute_dtype_from_env
+from ltx_core_mlx.model.transformer.sparse_attention import sol_taus_from_env
 from ltx_core_mlx.model.video_vae.video_vae import VideoDecoder, VideoEncoder
 from ltx_core_mlx.text_encoders.gemma.encoders.base_encoder import GemmaLanguageModel
 from ltx_core_mlx.text_encoders.gemma.feature_extractor import GemmaFeaturesExtractorV2
@@ -35,6 +38,7 @@ from ltx_pipelines_mlx.utils.blocks import (
     DurationPredictor,
     require_num_frames_source,
     resolve_num_frames,
+    snap_num_frames,
 )
 from ltx_pipelines_mlx.utils.constants import DEFAULT_NEGATIVE_PROMPT
 from ltx_pipelines_mlx.utils.helpers import has_generated_keyframes
@@ -45,8 +49,100 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from ltx_core_mlx.conditioning.prompt_relay import PromptRelayInput
+    from ltx_core_mlx.model.video_vae.diffusion_decoder.keyframes import DecodeKeyframes
     from ltx_pipelines_mlx.utils.samplers import OnStepFn
     from ltx_pipelines_mlx.utils.stepwise import StepwisePreview
+
+
+def apply_compute_dtype_from_env(dit: LTXModel) -> LTXModel:
+    """Apply ``LTX2_COMPUTE_DTYPE`` to a freshly loaded DiT (unset: no change).
+
+    Args:
+        dit: The loaded ``LTXModel`` or ``StreamingLTXModel``.
+
+    Returns:
+        ``dit``, with its compute dtype set when the variable asks for one.
+    """
+    dtype = compute_dtype_from_env()
+    if dtype is not None:
+        dit.set_compute_dtype(dtype)
+    return dit
+
+
+def unfused_loras_requested(lora_mode: str, low_ram_streaming: bool) -> bool:
+    """Whether to attach LoRAs to a **resident** DiT as run-time adapters instead of fusing them.
+
+    Under ``--low-ram`` this is ``False``: the streamed path takes the mode through
+    :class:`~ltx_core_mlx.loader.block_streaming.BlockLoraSource` instead (``fuse=False`` sources feed
+    run-time adapters on the streamed block, see :func:`streamed_lora_fuse`).
+
+    Args:
+        lora_mode: The pipeline's parsed ``LTX2_LORA_MODE`` (:attr:`BasePipeline.lora_mode`).
+        low_ram_streaming: Whether the pipeline streams the DiT blocks.
+
+    Returns:
+        ``True`` when the resident DiT should get adapters instead of an in-place fusion.
+    """
+    return lora_mode == "unfused" and not low_ram_streaming
+
+
+def streamed_lora_fuse(lora_mode: str) -> bool:
+    """``BlockLoraSource(fuse=...)`` for a task LoRA streamed under ``--low-ram``.
+
+    ``fused`` fuses each block's delta at bind (dequantize, add, re-quantize); ``unfused`` feeds the
+    factors to run-time adapters on the streamed block, so the quantized weights stay as stored.
+    The distilled LoRA is always fused (rank 384 / 450 on every block linear).
+    """
+    return lora_mode != "unfused"
+
+
+def reject_negative_prompt(negative_prompt: str | None, pipeline_name: str) -> None:
+    """Raise if a negative prompt is passed to a pipeline without CFG.
+
+    Distilled-sampler pipelines never run an unconditional pass, so a
+    negative prompt would be silently ignored. Refuse it instead.
+
+    Args:
+        negative_prompt: The user-supplied negative prompt (``None`` = not set).
+        pipeline_name: Pipeline class name, used in the error message.
+
+    Raises:
+        ValueError: If ``negative_prompt`` is not ``None``.
+    """
+    if negative_prompt is not None:
+        raise ValueError(
+            f"negative_prompt requires a CFG pipeline; {pipeline_name} uses the distilled "
+            "sampler (no classifier-free guidance). Use a dev pipeline (one-stage, two-stage, "
+            "two-stages-hq), pass nag=NAGConfig() to apply it through Normalized Attention "
+            "Guidance, or drop negative_prompt."
+        )
+
+
+def resolve_distilled_nag(negative_prompt: str | None, nag: NAGConfig | None, pipeline_name: str) -> NAGConfig | None:
+    """Validate a negative prompt on a CFG-less (distilled) pipeline, before any model load.
+
+    Without CFG the only way a negative prompt acts is NAG, which is opt-in: ``negative_prompt``
+    without ``nag`` is refused (:func:`reject_negative_prompt`) rather than silently switched to
+    a different mechanism, and ``nag`` without ``negative_prompt`` has nothing to guide away from.
+
+    Args:
+        negative_prompt: The user-supplied negative prompt (``None`` = not set; ``""`` is a prompt).
+        nag: The NAG settings, or ``None`` (NAG off).
+        pipeline_name: Pipeline class name, used in the error messages.
+
+    Returns:
+        ``nag`` when it is set and active, ``None`` when NAG is off or ``nag.scale == 1``
+        (the identity: nothing is encoded or computed).
+
+    Raises:
+        ValueError: On a negative prompt without NAG, or NAG without a negative prompt.
+    """
+    if nag is None:
+        reject_negative_prompt(negative_prompt, pipeline_name)
+        return None
+    if negative_prompt is None:
+        raise ValueError(f"nag needs a negative_prompt on {pipeline_name}: NAG guides away from that prompt.")
+    return nag if nag.active else None
 
 
 class BasePipeline:
@@ -105,6 +201,12 @@ class BasePipeline:
         self.low_ram_streaming = low_ram_streaming
         self.verbose = verbose
         self._loaded = False
+        # LTX2_LORA_MODE is parsed here so a bad value fails before any work: it is only consulted
+        # when a LoRA is attached, which for --dfr is after stage 1.
+        self.lora_mode = lora_mode_from_env()
+        # LTX2_SOL_TAU: block-sparse video self-attention in the distilled stage 2 (None = dense, the default).
+        # Parsed here so a malformed value fails before any model load.
+        self.sol_taus = sol_taus_from_env()
 
         if self.low_ram_streaming:
             # Disable Metal heap cache before any allocation. With cache enabled,
@@ -318,14 +420,17 @@ class BasePipeline:
         actually ran, for observability.
 
         Returns:
-            Concrete frame count, either passed through or predicted.
+            Concrete frame count on the causal grid: an explicit count is floored to it
+            (with a warning), a predicted one already lands on it.
         """
-        resolved = resolve_num_frames(
-            num_frames,
-            self._duration_predictor,
-            video_encoding=video_encoding,
-            audio_encoding=audio_encoding,
-            frame_rate=frame_rate,
+        resolved = snap_num_frames(
+            resolve_num_frames(
+                num_frames,
+                self._duration_predictor,
+                video_encoding=video_encoding,
+                audio_encoding=audio_encoding,
+                frame_rate=frame_rate,
+            )
         )
         if isinstance(num_frames, AutoDuration) and self.verbose:
             print(
@@ -340,8 +445,16 @@ class BasePipeline:
         with phase("Loading text encoder (Gemma)", verbose=self.verbose):
             self.prompt_encoder.load()
 
-    def _encode_text_with_negative(self, prompt: str) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    def _encode_text_with_negative(
+        self, prompt: str, negative_prompt: str | None = None
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
         """Load text encoder, encode prompt + negative prompt, materialize, free encoder.
+
+        ``negative_prompt=None`` encodes :data:`DEFAULT_NEGATIVE_PROMPT` (the
+        upstream CLI default). Any string — including ``""`` — is encoded
+        verbatim, matching upstream, where the pipelines encode whatever
+        ``negative_prompt`` they receive. The negative is always a single
+        global prompt: Prompt Relay only affects the positive side.
 
         The two encode calls are materialized **separately** (intermediate
         materialize between positive and negative) so they don't merge into
@@ -353,22 +466,36 @@ class BasePipeline:
         Returns:
             Tuple of (video_embeds, audio_embeds, neg_video_embeds, neg_audio_embeds).
         """
+        negative = DEFAULT_NEGATIVE_PROMPT if negative_prompt is None else negative_prompt
+        (video_embeds, audio_embeds), (neg_video_embeds, neg_audio_embeds) = self._encode_prompts(prompt, negative)
+        return video_embeds, audio_embeds, neg_video_embeds, neg_audio_embeds
+
+    def _encode_prompts(self, *prompts: str) -> list[tuple[mx.array, mx.array]]:
+        """Load the text encoder, encode each prompt, materialize it, free the encoder.
+
+        Each prompt is materialized on its own (see :meth:`_encode_text_with_negative`). The
+        distilled paths that encode the prompt alone call it with one prompt.
+
+        Returns:
+            One ``(video_embeds, audio_embeds)`` pair per prompt, in order.
+        """
         _materialize = getattr(mx, "eval")  # noqa: B009 -- security hook flags mx.eval pattern
 
         self._load_text_encoder()
 
+        encoded = []
         with phase("Encoding prompt", verbose=self.verbose):
-            video_embeds, audio_embeds = self._encode_text(prompt)
-            _materialize(video_embeds, audio_embeds)
-            neg_video_embeds, neg_audio_embeds = self._encode_text(DEFAULT_NEGATIVE_PROMPT)
-            _materialize(neg_video_embeds, neg_audio_embeds)
+            for text in prompts:
+                video_embeds, audio_embeds = self._encode_text(text)
+                _materialize(video_embeds, audio_embeds)
+                encoded.append((video_embeds, audio_embeds))
 
         # Free text encoder before loading heavy components
         self.text_encoder = None
         self.feature_extractor = None
         aggressive_cleanup()
 
-        return video_embeds, audio_embeds, neg_video_embeds, neg_audio_embeds
+        return encoded
 
     def _load_vae_encoder(self) -> None:
         """Load VAE encoder via the :class:`ImageConditioner` block."""
@@ -448,13 +575,25 @@ class BasePipeline:
             return versioned[-1]
         return model_dir / f"{stem}.safetensors"
 
+    @classmethod
+    def _resolve_distilled_transformer(cls, model_dir: Path) -> Path:
+        """Return the distilled transformer checkpoint of a pack.
+
+        ``transformer.safetensors`` when the pack ships a single transformer, else the
+        (possibly versioned) ``transformer-distilled*.safetensors`` via :meth:`_resolve_safetensors`.
+        """
+        single = model_dir / "transformer.safetensors"
+        return single if single.exists() else cls._resolve_safetensors(model_dir, "transformer-distilled")
+
     def _load_transformer_with_optional_streaming(self, transformer_path: Path) -> LTXModel:
         """Load a transformer from ``transformer_path``; honors ``_pending_loras``.
 
         The single entry point for DiT construction across every pipeline's
         ``load()``. Routes through :func:`utils._orchestration.load_transformer`
         when no LoRAs are pending, or fuses LoRA deltas into the weight dict
-        before quantization when ``self._pending_loras`` is set by the CLI.
+        before quantization when ``self._pending_loras`` is set by the CLI
+        (with ``LTX2_LORA_MODE=unfused``: loads the model as is and attaches
+        the LoRAs as run-time adapters, see :func:`ltx_core_mlx.loader.attach_loras`).
 
         In ``low_ram_streaming`` mode, LoRAs are attached as
         :class:`BlockLoraSource` objects on the :class:`StreamingLTXModel`
@@ -467,8 +606,9 @@ class BasePipeline:
             if not pending_loras:
                 from ltx_pipelines_mlx.utils._orchestration import load_transformer as _impl
 
-                return _impl(transformer_path, low_ram_streaming=self.low_ram_streaming)
+                return apply_compute_dtype_from_env(_impl(transformer_path, low_ram_streaming=self.low_ram_streaming))
 
+            unfused = unfused_loras_requested(self.lora_mode, self.low_ram_streaming)
             if self.low_ram_streaming:
                 from ltx_core_mlx.loader.block_streaming import BlockLoraSource
                 from ltx_core_mlx.loader.sd_ops import (
@@ -488,10 +628,20 @@ class BasePipeline:
                             block_prefix=LTXV_LORA_BLOCK_PREFIX,
                             strength=strength,
                             sd_ops=LTXV_LORA_COMFY_RENAMING_MAP,
+                            fuse=streamed_lora_fuse(self.lora_mode),
                         )
                     )
                 object.__setattr__(model, "_lora_sources", sources)
-                return model
+                return apply_compute_dtype_from_env(model)
+
+            if unfused:
+                from ltx_pipelines_mlx.utils._orchestration import attach_pending_loras
+                from ltx_pipelines_mlx.utils._orchestration import load_transformer as _load_impl
+
+                dit = _load_impl(transformer_path, low_ram_streaming=False)
+                # Nothing detaches user LoRAs, so the handle is dropped (a reload starts clean).
+                attach_pending_loras(dit, pending_loras)
+                return apply_compute_dtype_from_env(dit)
 
             transformer_weights = load_split_safetensors(transformer_path, prefix="transformer.")
             transformer_weights = self._fuse_pending_loras(transformer_weights, pending_loras)
@@ -506,7 +656,25 @@ class BasePipeline:
             _materialize = getattr(mx, "eval")  # noqa: B009 -- mx.eval is the MLX graph materialiser
             _materialize(dit.parameters())
             aggressive_cleanup()
-            return dit
+            return apply_compute_dtype_from_env(dit)
+
+    def _recast_after_inplace_fusion(self, dit: LTXModel | None = None) -> None:
+        """Re-apply the DiT's compute dtype after weights were fused in place.
+
+        LoRA fusion re-quantizes from a float32 weight, but since #186
+        (``fuse_loras._fuse_delta_with_quantized``) the fused scales/biases, like
+        fused float weights, keep their pre-fusion dtype, so with a compute dtype
+        set they are already in it. The recast is kept as a cheap safety net: a
+        fusion path that ever returned float32 scales would otherwise silently
+        run every fused layer's ``quantized_matmul`` in float32.
+
+        Args:
+            dit: The transformer that was fused (defaults to ``self.dit``).
+        """
+        dit = self.dit if dit is None else dit
+        dtype = getattr(dit, "compute_dtype", None)
+        if dit is not None and dtype is not None:
+            dit.set_compute_dtype(dtype)
 
     def _stepwise_hook(
         self,
@@ -545,6 +713,7 @@ class BasePipeline:
         *,
         frame_rate: float,
         seed: int = 0,
+        keyframes: DecodeKeyframes | None = None,
     ) -> str:
         """Inheritance wrapper around :func:`utils._orchestration.decode_and_save_video`."""
         from ltx_pipelines_mlx.utils._orchestration import decode_and_save_video as _impl
@@ -571,6 +740,7 @@ class BasePipeline:
                 low_memory=self.low_memory,
                 generate_audio=self.generate_audio,
                 seed=seed,
+                keyframes=keyframes,
             )
 
     # ------------------------------------------------------------------
@@ -595,41 +765,25 @@ class BasePipeline:
 
         # Stage 1: DiT (largest component); LoRA fusion happens inside the wrapper.
         if self.dit is None:
-            transformer_path = model_dir / "transformer.safetensors"
-            if not transformer_path.exists():
-                transformer_path = self._resolve_safetensors(model_dir, "transformer-distilled")
-
-            self.dit = self._load_transformer_with_optional_streaming(transformer_path)
+            self.dit = self._load_transformer_with_optional_streaming(self._resolve_distilled_transformer(model_dir))
 
         # Stage 2: VAE + audio (smaller components)
         self._load_decoders()
 
         self._loaded = True
 
-    def _encode_text_and_load(self, prompt: str) -> tuple[mx.array, mx.array]:
-        """Encode text, then finish loading remaining components.
+    def _encode_nag(self, negative_prompt: str, config: NAGConfig) -> NAGGuidance:
+        """Encode the NAG negative prompt and bind it to ``config`` (text encoder already loaded).
 
-        In low_memory mode this ensures Gemma is freed before the
-        transformer is loaded, keeping peak memory under control.
+        Materialized on its own, after the positive prompt, for the same watchdog reason as
+        :meth:`_encode_text_with_negative`. One encode per run: every step and both stages
+        reuse the result.
         """
-        # Load text encoder + connector if not already loaded
-        self._load_text_encoder()
-
-        # Encode text
-        video_embeds, audio_embeds = self._encode_text(prompt)
-        # NOTE: mx.eval is MLX graph evaluation, NOT Python eval()
-        mx.eval(video_embeds, audio_embeds)
-
-        # Free text encoder before loading heavy components
-        if self.low_memory:
-            self.text_encoder = None
-            self.feature_extractor = None
-            aggressive_cleanup()
-
-        # Load remaining components (DiT, VAE, vocoder)
-        self.load()
-
-        return video_embeds, audio_embeds
+        _materialize = getattr(mx, "eval")  # noqa: B009 -- mx.eval is the MLX graph materialiser
+        with phase("Encoding NAG negative prompt", verbose=self.verbose):
+            neg_video_embeds, neg_audio_embeds = self._encode_text(negative_prompt)
+            _materialize(neg_video_embeds, neg_audio_embeds)
+        return NAGGuidance.from_config(config, neg_video_embeds, neg_audio_embeds)
 
     def _encode_text(self, prompt: str) -> tuple[mx.array, mx.array]:
         """Encode prompt to (video, audio) embeddings via the PromptEncoder block.
@@ -702,6 +856,62 @@ class BasePipeline:
                 num_text_tokens=num_text_tokens,
                 epsilon=prompt_relay.epsilon,
                 strength=prompt_relay.strength,
+            )
+
+        return _build
+
+    @staticmethod
+    def _prompt_relay_audio_mask_builder(
+        prompt_relay: PromptRelayInput | None,
+        token_ranges: list[tuple[int, int]] | None,
+        num_text_tokens: int,
+        default_audio_strength: float,
+    ) -> Callable[[int, LatentState | None], mx.array | None]:
+        """Return a per-stage builder for the additive audio->text cross-attn bias (``audio_attn2``).
+
+        The closure takes ``(latent_f, audio_state)`` and is called once per stage: the
+        stage's audio tokens are laid on the video's latent-frame timeline (token *i* at
+        ``i * latent_f / num_audio_tokens``), with the same segments as
+        :meth:`_prompt_relay_mask_builder`. It returns ``None`` (and builds nothing) when
+        Prompt Relay is off, when the audio strength is 0 (a video-only relay then passes
+        exactly what it passed before the audio mask existed), and for an absent or frozen
+        audio stream, which is conditioning and is not generated.
+
+        ``default_audio_strength`` applies when ``prompt_relay.audio_strength`` is ``None``:
+        the distilled paths pass ``1.0``; the dev + CFG paths pass ``0.0``. On the CFG
+        two-stage path the audio mask did not move the speech into its segments (2.5 q8,
+        384x640x97, segments 6/7: one seed unchanged, another lost its first line, with
+        STG, the isolated-modality pass, audio CFG or the rescale changed one at a time),
+        so it is opt-in there.
+        """
+        audio_strength = (
+            default_audio_strength
+            if prompt_relay is None or prompt_relay.audio_strength is None
+            else prompt_relay.audio_strength
+        )
+        if token_ranges is None or audio_strength == 0.0:
+            return lambda latent_f, audio_state: None
+        from ltx_core_mlx.conditioning.prompt_relay import (
+            build_relay_mask_audio,
+            distribute_segment_lengths,
+        )
+
+        epsilon = prompt_relay.epsilon if prompt_relay.audio_epsilon is None else prompt_relay.audio_epsilon
+
+        def _build(latent_f: int, audio_state: LatentState | None) -> mx.array | None:
+            if audio_state is None or audio_state.frozen:
+                return None
+            seg_lengths = distribute_segment_lengths(
+                len(prompt_relay.local_prompts), latent_f, prompt_relay.segment_lengths
+            )
+            return build_relay_mask_audio(
+                token_ranges=token_ranges,
+                segment_lengths=seg_lengths,
+                num_audio_tokens=audio_state.latent.shape[1],
+                latent_frames=latent_f,
+                num_text_tokens=num_text_tokens,
+                epsilon=epsilon,
+                strength=audio_strength,
             )
 
         return _build

@@ -29,6 +29,8 @@ from ltx_core_mlx.utils.weights import (
 )
 
 if TYPE_CHECKING:
+    from ltx_core_mlx.loader.lora_adapters import AttachedLoras
+    from ltx_core_mlx.model.video_vae.diffusion_decoder.keyframes import DecodeKeyframes
     from ltx_pipelines_mlx.utils.blocks import AudioDecoder, VideoDecoder
 
 
@@ -93,6 +95,34 @@ def fuse_pending_loras(
 
     fused_sd = apply_loras(model_sd=model_sd, lora_sd_and_strengths=lora_sds)
     return fused_sd.sd
+
+
+def attach_pending_loras(
+    dit: LTXModel,
+    lora_paths: list[tuple[str, float]],
+) -> AttachedLoras:
+    """Attach LoRAs to a loaded transformer as run-time adapters (``LTX2_LORA_MODE=unfused``).
+
+    The unfused counterpart of :func:`fuse_pending_loras`: same files, same key renaming, but the
+    weights are left as loaded and every targeted layer adds ``(x @ A^T) @ B^T`` at run time.
+    """
+    from ltx_core_mlx.loader.lora_adapters import attach_loras
+    from ltx_core_mlx.loader.primitives import LoraStateDictWithStrength
+    from ltx_core_mlx.loader.sd_ops import LTXV_LORA_COMFY_RENAMING_MAP
+    from ltx_core_mlx.loader.sft_loader import SafetensorsStateDictLoader
+
+    loader = SafetensorsStateDictLoader()
+    lora_sds = []
+    for lora_path, strength in lora_paths:
+        resolved = resolve_lora_path(lora_path)
+        lora_sd = loader.load(resolved, sd_ops=LTXV_LORA_COMFY_RENAMING_MAP)
+        lora_sds.append(LoraStateDictWithStrength(state_dict=lora_sd, strength=strength))
+        print(f"  Attaching LoRA (unfused): {lora_path} (strength={strength:.2f})", file=sys.stderr)
+
+    handle = attach_loras(dit, lora_sds)
+    del lora_sds
+    aggressive_cleanup()
+    return handle
 
 
 def load_transformer(
@@ -190,6 +220,7 @@ def decode_and_save_video(
     low_memory: bool = True,
     generate_audio: bool = True,
     seed: int = 0,
+    keyframes: DecodeKeyframes | None = None,
 ) -> str:
     """Decode audio+video latents and mux to mp4 via ffmpeg.
 
@@ -211,10 +242,16 @@ def decode_and_save_video(
             non-zero, so callers (and stand-in test doubles) that pre-date
             the diffusion decoder's seeded noise draw keep working
             unchanged with the default seed. The conv decoder ignores it.
+        keyframes: Forwarded to ``video_decoder.decode_and_stream`` only
+            when given (not ``None``), so callers that pre-date the
+            keyframe-aware decode keep working unchanged. The conv decoder
+            warns and ignores it.
     """
     import tempfile
 
     decode_kwargs = {"seed": seed} if seed else {}
+    if keyframes is not None:
+        decode_kwargs["keyframes"] = keyframes
 
     if not generate_audio:
         video_decoder.decode_and_stream(
@@ -252,15 +289,19 @@ def combined_image_conditionings(
 ):
     """Build a list of conditioning items from a list of input images.
 
-    Mirrors upstream ``ltx_pipelines.utils.helpers.combined_image_conditionings``:
+    Mirrors upstream ``ltx_pipelines.utils.helpers.image_conditionings`` +
+    ``LoadedImageConditioning.to_item`` (v1.5.0), dispatching on the binding:
 
-    - First image with ``frame_idx == 0`` becomes a
-      :class:`VideoConditionByLatentIndex` (replaces latent[0]).
-    - Other images become :class:`VideoConditionByKeyframeIndex`
-      entries appended at their respective frame indices.
+    - :class:`ImageReplace` at pixel frame ``f`` becomes a
+      :class:`VideoConditionByLatentIndex` replacing latent
+      ``replacement_latent_index(f)`` (``0`` for frame 0, ``1 + (f - 1) // 8``
+      otherwise).
+    - :class:`ImageGuide` becomes a :class:`VideoConditionByKeyframeIndex`
+      appended at its pixel frame.
 
     Args:
-        images: List of :class:`ImageConditioningInput`.
+        images: List of :class:`ImageConditioningInput` whose ``crf`` has
+            been resolved (``ImageConditioner.resolve_crf``).
         enc_h: Encoder spatial height (must be divisible by 32).
         enc_w: Encoder spatial width.
         spatial_dims: ``(F, H, W)`` latent shape of the target video.
@@ -273,23 +314,26 @@ def combined_image_conditionings(
     """
     from ltx_core_mlx.conditioning.types.keyframe_cond import VideoConditionByKeyframeIndex
     from ltx_core_mlx.conditioning.types.latent_cond import VideoConditionByLatentIndex
-    from ltx_pipelines_mlx.utils.media_io import DEFAULT_IMAGE_CRF, load_image_and_preprocess
+    from ltx_pipelines_mlx.utils.media_io import load_image_and_preprocess
+    from ltx_pipelines_mlx.utils.types import replacement_latent_index
 
     conditionings: list = []
     for img in images:
-        # Forward the per-image CRF (upstream-iso). Falls back to the
-        # upstream default (33) if the image item doesn't expose a CRF
-        # field — preserves I2V quality alignment with training.
-        img_crf = getattr(img, "crf", DEFAULT_IMAGE_CRF)
-        img_tensor = load_image_and_preprocess(img.path, enc_h, enc_w, crf=img_crf)
+        # Forward the per-image CRF (upstream-iso). It must already be resolved
+        # against the checkpoint (``ImageConditioner.resolve_crf``); a ``None``
+        # CRF raises in ``preprocess`` rather than silently defaulting.
+        img_tensor = load_image_and_preprocess(img.path, enc_h, enc_w, crf=img.crf)
         img_tensor = img_tensor[:, :, None, :, :]  # add F=1 dim
         ref_latent = video_encoder.encode(img_tensor)  # (1, 128, 1, H', W')
         ref_tokens = ref_latent.transpose(0, 2, 3, 4, 1).reshape(1, -1, 128)
+        # Evaluate while the encoder is loaded: left lazy, the encode would run inside the first
+        # denoising step, with the VAE encoder still referenced next to the DiT.
+        mx.eval(ref_tokens)
 
-        if img.frame_idx == 0:
+        if img.replaces:
             conditionings.append(
                 VideoConditionByLatentIndex(
-                    frame_indices=[0],
+                    frame_indices=[replacement_latent_index(img.frame_idx)],
                     clean_latent=ref_tokens,
                     strength=img.strength,
                 )
@@ -308,6 +352,7 @@ def combined_image_conditionings(
 
 
 __all__ = [
+    "attach_pending_loras",
     "combined_image_conditionings",
     "decode_and_save_video",
     "fuse_pending_loras",

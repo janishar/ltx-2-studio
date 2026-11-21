@@ -22,7 +22,7 @@ from ltx_core_mlx.conditioning.types.attention_strength_wrapper import Condition
 from ltx_core_mlx.conditioning.types.reference_video_cond import VideoConditionByReferenceLatent
 from ltx_core_mlx.utils.ffmpeg import probe_video_info
 from ltx_core_mlx.utils.positions import compute_video_positions
-from ltx_core_mlx.utils.video import load_video_frames_normalized
+from ltx_pipelines_mlx.utils.media_io import decode_video_by_frame, video_preprocess
 
 logger = logging.getLogger(__name__)
 
@@ -102,10 +102,16 @@ def append_ic_lora_reference_video_conditionings(
     num_frames: int,
     video_encoder,
     reference_downscale_factor: int,
+    frame_rate: float,
     conditioning_attention_strength: float = 1.0,
     conditioning_attention_mask: mx.array | None = None,
 ) -> None:
     """Append :class:`VideoConditionByReferenceLatent` items for each reference path.
+
+    ``frame_rate`` is the target's frame rate: upstream divides the reference's temporal
+    positions by ``latent_tools.fps`` (``VideoConditionByReferenceLatent.apply_to``), so the
+    reference tokens sit on the same time axis as the target tokens. Defaulting to 24 fps
+    here would drift the reference RoPE positions on every non-24 fps render.
 
     Mirrors upstream ``ltx_pipelines.iclora_utils.append_ic_lora_reference_video_conditionings``,
     minus the ``tiling_config`` arg (our VAE encoder doesn't expose a tiled-encode
@@ -132,15 +138,16 @@ def append_ic_lora_reference_video_conditionings(
         max_frames = min(num_frames, info.num_frames)
         k = max(1, (max_frames - 1) // 8)
         vae_compatible_frames = 1 + k * 8
-        video = load_video_frames_normalized(video_path, ref_height, ref_width, vae_compatible_frames)
-        video = (video * 2.0 - 1.0).astype(mx.bfloat16)
+        video = video_preprocess(
+            decode_video_by_frame(video_path, frame_cap=vae_compatible_frames), ref_height, ref_width
+        )
         encoded_video = video_encoder.encode(video)
         _mx_eval(encoded_video)
 
         ref_F = encoded_video.shape[2]
         ref_H = encoded_video.shape[3]
         ref_W = encoded_video.shape[4]
-        ref_positions = compute_video_positions(ref_F, ref_H, ref_W)
+        ref_positions = compute_video_positions(ref_F, ref_H, ref_W, frame_rate=frame_rate)
         ref_tokens = encoded_video.transpose(0, 2, 3, 4, 1).reshape(1, -1, 128)
 
         if conditioning_attention_mask is not None:
@@ -170,8 +177,43 @@ def append_ic_lora_reference_video_conditionings(
         conditionings.append(cond)
 
 
+def reference_conditioning_from_latent(
+    latent: mx.array,
+    *,
+    frame_rate: float,
+    downscale_factor: int,
+    strength: float = 1.0,
+) -> VideoConditionByReferenceLatent:
+    """IC-LoRA reference item from an already-encoded ``(1, 128, F, H, W)`` latent.
+
+    The file-based :func:`append_ic_lora_reference_video_conditionings` encodes videos first;
+    DFR conditions its detailing stage on the stage-1 latent it already holds (upstream
+    ``VideoConditionByReferenceLatent(latent=reserved_half_res_video, ...)``).
+
+    Args:
+        latent: Already-encoded video latent, shape ``(1, 128, F, H, W)``.
+        frame_rate: Video frame rate, used to compute pixel-space reference positions.
+        downscale_factor: Spatial downscale factor for the reference (read from the IC-LoRA's
+            safetensors metadata by the caller).
+        strength: Conditioning strength for the reference latent.
+
+    Returns:
+        A :class:`VideoConditionByReferenceLatent` item ready to append to the conditioning list.
+    """
+    _, _, f, h, w = latent.shape
+    tokens = latent.transpose(0, 2, 3, 4, 1).reshape(1, -1, latent.shape[1])
+    positions = compute_video_positions(f, h, w, frame_rate=frame_rate)
+    return VideoConditionByReferenceLatent(
+        reference_latent=tokens,
+        reference_positions=positions,
+        downscale_factor=downscale_factor,
+        strength=strength,
+    )
+
+
 __all__ = [
     "append_ic_lora_reference_video_conditionings",
     "downsample_mask_video_to_latent",
     "read_lora_reference_downscale_factor",
+    "reference_conditioning_from_latent",
 ]
