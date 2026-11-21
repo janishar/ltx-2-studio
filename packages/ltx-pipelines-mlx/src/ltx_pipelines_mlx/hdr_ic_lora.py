@@ -200,8 +200,16 @@ def _require_ltx25_pack(model_dir: str) -> None:
     Raises:
         ValueError: ``model_dir`` is not an LTX-2.5 pack.
     """
+    from ltx_core_mlx.loader.official_pack import resolve_official_model_dir
+
     local = Path(model_dir)
-    config_dir = local if local.exists() else Path(hf_hub_download(model_dir, "embedded_config.json")).parent
+    # Fork: a directory of official Lightricks files has no embedded_config.json of its own; its
+    # virtual pack (header-only, cheap to build) carries the config the generation check reads.
+    config_dir = (
+        resolve_official_model_dir(local)
+        if local.exists()
+        else Path(hf_hub_download(model_dir, "embedded_config.json")).parent
+    )
     if not is_ltx25_pack(config_dir):
         raise ValueError("hdr-ic-lora needs an LTX-2.5 pack (the SDR-to-HDR IC-LoRA is 2.5-only)")
 

@@ -367,3 +367,11 @@ def test_real_download_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         class_predicate=lambda p, m: isinstance(m, nn.Linear) and f"transformer.{p}.scales" in keys,
     )
     assert {f"transformer.{k}" for k, _ in tree_flatten(model.parameters())} == keys
+
+
+def test_hdr_ic_lora_accepts_official_weights(official_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """hdr-ic-lora's 2.5 check reads the virtual pack's config, not the official directory's (it has none)."""
+    from ltx_pipelines_mlx.hdr_ic_lora import _require_ltx25_pack
+
+    monkeypatch.setenv(op.CACHE_ENV, str(tmp_path / "cache"))
+    _require_ltx25_pack(str(official_dir))  # used to raise "needs an LTX-2.5 pack"
