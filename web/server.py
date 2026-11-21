@@ -62,15 +62,22 @@ STATIC_DIR = WEB_DIR / "static"
 
 #: Subcommands the UI may run, and which of them take --model / --gemma / --quantize-on-load.
 ALLOWED_COMMANDS = {
-    "generate", "a2v", "retake", "extend", "keyframe", "ic-lora", "hdr-ic-lora", "lipdub",
+    "generate", "a2v", "retake", "extend", "ic-lora", "hdr-ic-lora", "lipdub",
     "enhance", "info", "preprocess", "slice", "train",
 }  # fmt: skip
 MODEL_COMMANDS = ALLOWED_COMMANDS - {"enhance", "slice", "train"}
-GEMMA_COMMANDS = MODEL_COMMANDS - {"info"} | {"enhance"}
-QUANTIZE_COMMANDS = {"generate", "a2v", "retake", "extend", "keyframe", "ic-lora", "hdr-ic-lora", "lipdub"}
+#: hdr-ic-lora takes neither a text encoder (its LoRA ships scene embeddings) nor --quantize-on-load.
+GEMMA_COMMANDS = MODEL_COMMANDS - {"info", "hdr-ic-lora"} | {"enhance"}
+QUANTIZE_COMMANDS = {"generate", "a2v", "retake", "extend", "ic-lora", "lipdub"}
 SERVER_OWNED_FLAGS = {"--output", "-o", "--model", "-m", "--gemma", "--quantize-on-load", "--stepwise-image-output-dir"}
 #: Subcommands whose pipelines accept the --stepwise-* live preview flags.
-STEPWISE_COMMANDS = {"generate", "a2v", "retake", "extend", "keyframe", "ic-lora", "hdr-ic-lora", "lipdub"}
+STEPWISE_COMMANDS = {"generate", "a2v", "retake", "extend", "ic-lora", "lipdub"}
+#: Opt-in environment switches a render may set (``req["env"]``), with the values each accepts.
+RENDER_ENV = {
+    "LTX2_COMPUTE_DTYPE": re.compile(r"float16|bfloat16|float32"),
+    "LTX2_LORA_MODE": re.compile(r"fused|unfused"),
+    "LTX2_SOL_TAU": re.compile(r"\d+(\.\d+)?(,\d+(\.\d+)?)*|off"),
+}
 PREVIEW_NAME = re.compile(r"^seed_-?\d+(?:_s(\d+))?_step(\d+)of(\d+)\.webp$")
 
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
@@ -203,7 +210,8 @@ def request_guard(method: str, path: str, headers: Any, allowed_hosts: set[str])
 
 #: Task values that change how much work a render does (compared exactly for estimates).
 WORKLOAD_VALUE = re.compile(
-    r"steps|pipeline|teacache|topology|skipStage2|keyframes|decoder|^mode$|^cfg$|^stg$", re.IGNORECASE
+    r"steps|pipeline|teacache|topology|skipStage2|keyframes|decoder|upscalings|refineAudio|highQuality|^nag$|^mode$|^cfg$|^stg$",
+    re.IGNORECASE,
 )
 
 
@@ -1282,6 +1290,20 @@ class Runner:
             argv += ["--output", str(output)]
         return argv, output, session
 
+    @staticmethod
+    def render_env(req: dict[str, Any]) -> dict[str, str]:
+        """The allowlisted ``LTX2_*`` switches a render asked for; anything else is refused."""
+        env = req.get("env") or {}
+        if not isinstance(env, dict):
+            raise ValueError("env must be an object")
+        out: dict[str, str] = {}
+        for key, value in env.items():
+            pattern = RENDER_ENV.get(key)
+            if pattern is None or not isinstance(value, str) or not pattern.fullmatch(value):
+                raise ValueError(f"unsupported render setting: {key}={value!r}")
+            out[key] = value
+        return out
+
     def _unique_output(self, directory: Path, base: str, suffix: str) -> Path:
         """``base`` + suffix, numbered when a file or a queued job already claims it.
 
@@ -1299,6 +1321,7 @@ class Runner:
     def submit(self, req: dict[str, Any]) -> dict[str, Any]:
         job_id = uuid.uuid4().hex[:10]
         argv, output, session = self.build_argv(req, job_id)
+        env = self.render_env(req)
         preview_dir = self.state.previews_dir(session) / job_id if "--stepwise-image-output-dir" in argv else None
         job = {
             "id": job_id,
@@ -1310,7 +1333,10 @@ class Runner:
             "status": "queued",
             "created": now_iso(),
             "argv": argv,
-            "argv_display": "ltx-2-mlx " + " ".join(_quote(a) for a in argv),
+            "env": env,
+            "argv_display": "".join(f"{k}={v} " for k, v in env.items())
+            + "ltx-2-mlx "
+            + " ".join(_quote(a) for a in argv),
             "output": str(output) if output else None,
             "output_kind": req.get("output", "mp4"),
             "params": req.get("params", {}),
@@ -1387,7 +1413,7 @@ class Runner:
         self.emit("job", self.summary(job))
         self.emit("queue", self.queue_state())
         self.log(job["session"], f"$ {job['argv_display']}", kind="cmd")
-        env = {**os.environ, "PYTHONUNBUFFERED": "1", "TQDM_MININTERVAL": "0.5"}
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", "TQDM_MININTERVAL": "0.5", **(job.get("env") or {})}
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "ltx_pipelines_mlx", *job["argv"]],
             cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

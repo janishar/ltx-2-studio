@@ -1,7 +1,7 @@
 # ltx studio
 
 A local web control surface for every `ltx-2-mlx` command — text, image, audio
-and video to video, retake/extend, keyframes, IC-LoRA control, prompt tools and
+and video to video, retake/extend, image interpolation, IC-LoRA control, SDR → HDR, prompt tools and
 training — from one browser tab, with nothing sent off your machine.
 
 It is a Python server (`server.py`, no web framework, so it runs in the repo's
@@ -101,8 +101,8 @@ installs for the debugger), **test: fast suite** (default test task) and
 ## Using it
 
 1. Pick a **task**. Tasks are grouped: Generate (text, image, first+last frame,
-   multi-image anchors, prompt beats), Audio, Edit Video (retake, extend,
-   keyframe interpolation), Control (IC-LoRA control, HDR, lip dub), Tools
+   multi-image anchors, prompt beats), Audio, Edit Video (retake, extend),
+   Control (IC-LoRA control, SDR → HDR, lip dub), Tools
    (prompt enhance, model info) and Training (slice, preprocess, train). Tasks
    the current model can't run explain why and stay disabled.
 2. Drop or browse **inputs** (images, videos, audio). helmstudio keeps them as
@@ -127,6 +127,9 @@ installs for the debugger), **test: fast suite** (default test task) and
    **Extra arguments** if you ever need to. It is refused with an explanation on
    models without the decoder weights, and on live preview, which decodes one
    window per step and needs the conv decoder.
+   See [Options](#options) for the pipelines and switches synced from upstream
+   ltx-2-mlx 0.18 (DFR, NAG, refine audio, image bindings, distilled audio →
+   video / retake / extend, float16 compute, sparse stage 2).
 4. **Render** (or ⌘/Ctrl+Enter) queues the job; **Queue 3 seeds** (⇧⌘/Ctrl+Enter)
    queues three random seeds and opens them side by side when they finish (see
    [Comparing takes](#comparing-takes)). Both sit in the render bar pinned to the
@@ -183,11 +186,49 @@ Esc or **Close** returns to the selected take.
 
 Space, arrows and J/K are ignored while typing in a field.
 
+## Options
+
+What each task offers beyond the prompt, canvas, duration and seed. Every
+option maps to one `ltx-2-mlx` flag or `LTX2_*` variable; **Command** shows
+the result.
+
+| Option | Where | Flag | Notes |
+| --- | --- | --- | --- |
+| **Pipeline: DFR** | generate tasks | `--dfr` | LTX-2.5, experimental: distilled stage 1 with its own keyframes, then full-res detailing with the official detailing IC-LoRA — a gated Hugging Face repo; accept its licence once. **Detailing IC-LoRA**, **Spatial upscalings** (2 = H/4 → H/2 → full-res epilogue) and **Temporal upscalings** (2× / 4× frames and fps) sit in Advanced. Generated keyframes are off on DFR (it places its own). |
+| **Refine audio in stage 2** | generate, Two-stage | `--refine-audio` | Denoise the audio with the video in stage 2 instead of keeping the stage-1 audio. |
+| **Negative prompt** | Advanced | `--negative-prompt` | Used directly by the CFG pipelines (blank = upstream default). On the distilled and DFR paths it needs **NAG**. |
+| **NAG** (+ scale, alpha, tau, video only) | Advanced, distilled / DFR | `--nag`, `--nag-scale`, `--nag-alpha`, `--nag-tau`, `--nag-video-only` | Experimental: the negative prompt acts inside the text cross-attentions instead of a second pass, a few percent per step. Refused without a negative prompt. |
+| **Image binding** | Image → Video, Multi-Image Anchors | `--image PATH FRAME STRENGTH replace\|guide` | **Auto** (default: frame 0 replaces, later frames guide), **Replace** pins the image on a latent start, **Guide** is a soft keyframe. |
+| **Bindings: Both guide** | First + Last Frame | `--image … 0 … guide --image … last … guide` | Interpolation between two images. With **Two-stage** and **Refine audio** it is what the removed `keyframe` command did. The last frame is `last`, so it also follows auto duration. |
+| **Audio relay strength / epsilon** | Prompt Beats, Advanced | `--relay-audio-strength`, `--relay-audio-epsilon` | Prompt Relay on the audio cross-attention: keeps each beat's speech and sounds in its slice. Default 1.0 on distilled / DFR, 0 on CFG pipelines; 0 = video only. |
+| **Pipeline: Distilled** | Audio → Video, Retake, Extend | `--distilled` | Experimental, 10–20× faster, no CFG: needs the distilled transformer, not the dev one. Distilled extend continues after the video only and can take **image anchors** for the new part (seconds of the added part). |
+| **Pipeline: DFR** | Audio → Video | `--dfr` | LTX-2.5, experimental: distilled audio → video on the DFR base path. |
+| **Low RAM block streaming** | Advanced | `--low-ram` | Every generating task. Converted packs only (not official-weights directories). |
+| **Compute dtype: float16** | Advanced | `LTX2_COMPUTE_DTYPE=float16` | Runs the DiT's attention and feed-forward in float16 (residual stream stays float32): faster, opt-in. |
+| **LoRA mode: Unfused** | Advanced | `LTX2_LORA_MODE=unfused` | Applies LoRAs at run time instead of fusing them into quantized weights, where re-quantizing loses most of a small LoRA's update (IC-LoRAs, detailing LoRA, your own LoRAs). |
+| **TeaCache** | Audio → Video, Dev | `--enable-teacache` | LTX-2.3 packs only, as on generate. |
+| **Sparse stage 2 (Sol τ)** | Advanced | `LTX2_SOL_TAU=1.0,1.25,1.5` | Block-sparse video self-attention in the distilled stage 2, one threshold per step (the last repeats). Blank = dense (default). Distilled paths only; ignored elsewhere. |
+
+The three `LTX2_*` settings are passed to the render's environment; the server
+accepts only those names, with values of the expected shape.
+
+**SDR → HDR** (`hdr-ic-lora`, LTX-2.5) is upstream's ACEScct pipeline: an SDR
+video (8k+1 frames) in, an HLG BT.2020 10-bit master out with EXR frames beside
+it (`<take>_<colour space>_exr/` in the session's takes folder). It takes no
+prompt; give it the local LoRA and scene-embeddings files from the gated
+`Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR` repo. **Control Video → Video**
+(`ic-lora`) runs on LTX-2.5 with the `Lightricks/LTX-2.5-22b-IC-LoRA-*` LoRAs
+and refuses a LoRA of the other generation. **Lip dub** stays LTX-2.3 only.
+
+Removed with upstream 0.18: the **Keyframe Interpolation** task (`keyframe` is
+gone from the CLI; use First + Last Frame as above), and tiling on audio → video
+and IC-LoRA tasks (the CLI now refuses `--tile-*` where it was ignored).
+
 ## Canvas size
 
 Pick an **aspect ratio** and drag **Megapixels** (0.1–2.1 MP); the studio
 solves the closest legal width × height. LTX needs sizes on a pixel grid:
-two-stage pipelines (distilled, two-stage, HQ, audio → video, keyframe,
+two-stage pipelines (distilled, two-stage, HQ, DFR, audio → video,
 IC-LoRA, lip dub) render stage 1 at half size, so their sizes step in
 multiples of **64**; `generate` with the one-stage pipeline renders at full
 size and steps in multiples of **32**. Switching pipeline re-fits the size to
@@ -211,7 +252,7 @@ Off by default. Tick **Live preview** (above the Render button) to have the
 pipeline decode a short animated WebP of the current latent while it denoises;
 each one appears in the viewer as soon as it is written, with a badge showing
 its step and stage (e.g. `Preview step 3/8 · stage 1`). Available for
-generate, audio → video, retake, extend, keyframe, IC-LoRA, HDR and lip dub;
+generate, audio → video, retake, extend, IC-LoRA and lip dub;
 the option hides for other tasks.
 
 | Setting | CLI flag | Effect |
@@ -314,8 +355,9 @@ tool must: other websites and other machines driving it.
 Edit `static/tasks.js` only: declare the subcommand, which shared blocks it uses
 (prompt, canvas, duration, seed, low-RAM, tiling, quantize), its fields, an
 availability check, and a `build()` that returns the argument list. The server
-appends `--model`, `--gemma`, `--quantize-on-load` and `--output` itself and
-only runs whitelisted subcommands, without a shell.
+appends `--model`, `--gemma`, `--quantize-on-load` and `--output` itself (the
+last three only where the subcommand takes them) and only runs whitelisted
+subcommands, without a shell.
 
 ## Requirements and limits
 

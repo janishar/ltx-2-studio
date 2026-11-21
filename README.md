@@ -5,8 +5,8 @@ local web studio.**
 
 ltx-2-studio runs [Lightricks LTX-2](https://github.com/Lightricks/LTX-2)
 (LTX-2.3 and LTX-2.5) on Metal through MLX: text, image, audio and video to
-video with synchronized stereo audio, retake/extend, keyframes, IC-LoRA
-control, prompt beats and LoRA training. It loads the **official Lightricks
+video with synchronized stereo audio, retake/extend, image interpolation, IC-LoRA
+control, SDR → HDR, prompt beats and LoRA training. It loads the **official Lightricks
 LTX-2.5 files directly** — converting and quantizing them in memory at load
 time, no conversion step — and ships **ltx studio**, a browser UI over every
 command with a take history, chaining, and a timeline editor. Nothing is sent
@@ -130,7 +130,7 @@ so the layout can differ. What each file unlocks:
 | `ltx-2.5-video-vae-conv-bf16`, `ltx-2.5-audio-vae-bf16` | Every generation (decode + audio) |
 | `ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0` | Two-stage upscaling |
 | `ltx-2.5-duration-head-bf16` *(optional)* | Auto duration (omit `-f`) |
-| `ltx-2.5-22b-dev-transformer-bf16` *(optional, ~42 GB)* | Two-stage / HQ / one-stage, audio → video, retake, extend, keyframe interpolation |
+| `ltx-2.5-22b-dev-transformer-bf16` *(optional, ~42 GB)* | Two-stage / HQ / one-stage, dev audio → video / retake / extend, interpolation between images |
 | `ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0` *(optional)* | Temporal upscaling |
 
 Nothing converted is written to disk: at load time the weights are renamed,
@@ -194,12 +194,23 @@ ltx-2-mlx generate --distilled --model $M --frame-rate 24 -f 97 -p "cinematic ki
 # bf16 or int4 instead of the int8 default
 ltx-2-mlx generate --distilled --model $M --frame-rate 24 -f 49 --quantize-on-load none -p "..." -o bf16.mp4
 
-# With the dev transformer: two-stage + CFG, audio → video, retake, extend, keyframes
+# Distilled audio → video, retake, extend (no dev transformer needed; experimental, 10-20x faster)
+ltx-2-mlx a2v      --distilled --model $M --frame-rate 24 --audio song.wav -p "a singer on stage" -o a2v.mp4
+ltx-2-mlx retake   --distilled --model $M --video clip.mp4 --start 2 --end 5 -p "he waves instead" -o retake.mp4
+ltx-2-mlx extend   --distilled --model $M --video clip.mp4 --extend-frames 6 -p "the car drives off" -o extend.mp4
+
+# Negative prompt on the distilled path (NAG, experimental)
+ltx-2-mlx generate --distilled --model $M --frame-rate 24 -f 49 -p "..." --nag --negative-prompt "blurry, distorted hands" -o nag.mp4
+
+# With the dev transformer: two-stage + CFG, audio → video, retake, extend
 ltx-2-mlx generate --two-stage --model $M --frame-rate 24 -f 97 -p "..." -o two_stage.mp4
 ltx-2-mlx a2v      --model $M --frame-rate 24 --audio song.wav -p "a singer on stage" -o a2v.mp4
 ltx-2-mlx retake   --model $M --video clip.mp4 --start 2 --end 5 -p "he waves instead" -o retake.mp4
 ltx-2-mlx extend   --model $M --video clip.mp4 --extend-frames 6 -p "the car drives off" -o extend.mp4
-ltx-2-mlx keyframe --model $M --frame-rate 24 --start a.png --end b.png -p "a smooth morph" -o morph.mp4
+
+# Interpolate between two images (replaces the removed keyframe command)
+ltx-2-mlx generate --two-stage --refine-audio --model $M --frame-rate 24 -f 97 \
+    --image a.png 0 1.0 guide --image b.png last 1.0 guide -p "a smooth morph" -o morph.mp4
 ```
 
 Frame counts must be `8k + 1` (9, 17, 25 … 97, 121 = 5 s at 24 fps). Omit
@@ -253,7 +264,8 @@ pipe.generate_and_save(
 Other classes: `TI2VidTwoStagesPipeline` (dev + CFG + upscale),
 `TI2VidTwoStagesHQPipeline` (res_2s sampler), `TI2VidOneStagePipeline`,
 `A2VidPipelineTwoStage`, `RetakePipeline` (retake and extend),
-`KeyframeInterpolationPipeline`, `ICLoraPipeline`, `HDRICLoraPipeline`,
+`ExtendDistilledPipeline`, `A2VidDistilledPipeline`,
+`DFRPipeline`, `A2VidDFRPipeline`, `ICLoraPipeline`, `HDRICLoraPipeline`,
 `LipDubPipeline`.
 
 ## Features
@@ -264,16 +276,19 @@ or left bf16 in memory; only configs and tokenizer assets are cached. The
 transformer and Gemma quantize in about 5 s each on an M5 Pro.
 
 **Every way to generate.** Text, image, first+last frame, multi-image anchors
-and prompt beats → video; audio → video; retake a time range; extend before or
-after; keyframe interpolation; IC-LoRA control video (depth, canny, pose,
-motion tracks), HDR output and lip dub; prompt enhancement; clip slicing,
-dataset preprocessing and LoRA training. Every video comes with synchronized
-48 kHz stereo audio.
+and prompt beats → video (Prompt Relay gates the audio too); audio → video;
+retake a time range; extend before or after; interpolation between images
+(`replace` / `guide` image bindings); distilled audio → video, retake and extend
+(10–20× faster, no CFG); DFR detail rendering on LTX-2.5; a negative prompt on
+the distilled path (NAG); IC-LoRA control video (depth, canny, pose, motion
+tracks, and the LTX-2.5 IC-LoRAs), SDR → HDR (HLG master + EXR) and lip dub;
+prompt enhancement; clip slicing, dataset preprocessing and LoRA training.
+Every video comes with synchronized 48 kHz stereo audio.
 
 **A studio, not a command line.** ltx studio renders a form for each task from
 a declarative catalog (`web/static/tasks.js`), checks inputs before launch,
 shows the exact command, and greys out tasks the loaded model can't run (dev
-transformer missing, IC-LoRA on LTX-2.5) with the reason. Canvas size is
+transformer missing, an LTX-2.3-only task on LTX-2.5) with the reason. Canvas size is
 picked by aspect ratio (or the input's) and megapixels, solved onto the ×64
 (two-stage) or ×32 (one-stage) grid LTX requires. Renders queue one at
 a time with live phase, denoising-step progress, elapsed time, Stop, and a
@@ -302,12 +317,15 @@ where in the video (start, middle, end or a frame index). Each preview is
 labelled with its step and stage. Once the take finishes, **Previews (N)**
 lets you scrub back through how it formed. It costs a VAE decode per preview
 and keeps the decoder in memory, so it is off by default. Supported by text,
-image and audio → video, retake, extend, keyframe and the IC-LoRA tasks.
+image and audio → video, retake, extend, IC-LoRA control and lip dub.
 From the CLI the same previews come from `--stepwise-image-output-dir`.
 
-**Memory tools.** `--low-ram` streams transformer blocks from a converted pack
-(q8 on 16 GB, bf16 on 32 GB). `--tile-frames` / `--tile-spatial` split
-attention for long or HD clips.
+**Memory and speed tools.** `--low-ram` streams transformer blocks from a
+converted pack (q8 on 16 GB, bf16 on 32 GB) on every generating command.
+`--tile-frames` / `--tile-spatial` split attention for long or HD clips on
+`generate`. `LTX2_COMPUTE_DTYPE=float16` runs the DiT's attention and
+feed-forward in float16, and `LTX2_SOL_TAU` makes the distilled stage 2
+block-sparse; ltx studio offers both under Advanced.
 
 ## Sessions and state
 
@@ -336,8 +354,12 @@ sizes.
 | --- | --- | --- |
 | Distilled text/image → video, anchors, prompt beats | ✅ | ✅ |
 | Auto duration (DurationHead) | ✅ with the duration head file | LTX-2.5 packs |
-| Two-stage / HQ / one-stage, a2v, retake, extend, keyframe | with the dev transformer (not yet validated on official files) | ✅ |
-| IC-LoRA, HDR IC-LoRA, lip dub | — (no official LTX-2.5 task IC-LoRAs) | LTX-2.3 packs |
+| Distilled a2v / retake / extend, NAG | ✅ | ✅ |
+| Two-stage / HQ / one-stage, dev a2v / retake / extend | with the dev transformer (not yet validated on official files) | ✅ |
+| DFR (`generate --dfr`, `a2v --dfr`) | with the gated detailing IC-LoRA (not yet validated on official files) | LTX-2.5 packs |
+| IC-LoRA control | with the `Lightricks/LTX-2.5-22b-IC-LoRA-*` LoRAs | ✅ (matching generation) |
+| SDR → HDR (`hdr-ic-lora`) | with the gated SDR-to-HDR LoRA files | LTX-2.5 packs |
+| Lip dub | — (no LTX-2.5 LipDub LoRA) | LTX-2.3 packs |
 | `--low-ram` block streaming | — | ✅ |
 | Prompt enhancement, TeaCache | — (Gemma 3 / LTX-2.3 only) | LTX-2.3 packs |
 
@@ -353,39 +375,41 @@ ltx-2-mlx generate   Text/image → video
   --output, -o           Output .mp4 (required)
   --model, -m            Model directory or Hugging Face repo
   --quantize-on-load     8 | 4 | none — official LTX-2.5 files only (default: 8)
-  --distilled | --two-stage | --two-stages-hq | --one-stage   Pipeline
+  --distilled | --two-stage | --two-stages-hq | --one-stage | --dfr   Pipeline
+  --refine-audio         --two-stage: refine the audio in stage 2 too
   --height, -H / --width, -W   Output size (multiples of 64 for two-stage)
   --frames, -f           8k+1 frame count; optional on LTX-2.5 (auto duration)
   --frame-rate           Output fps (required)
   --auto-duration MIN:MAX   Clamp the predicted duration in seconds
-  --image, -i PATH [FRAME STRENGTH [CRF]]   Image anchor, repeatable
-  --segment TEXT [LEN]   Prompt Relay beat, repeatable
+  --image, -i PATH [FRAME STRENGTH [auto|replace|guide] [CRF]]   Image anchor, repeatable;
+                         FRAME may be `last` or negative
+  --segment TEXT [LEN]   Prompt Relay beat, repeatable (--relay-audio-strength for the audio)
+  --negative-prompt      CFG negative; on --distilled / --dfr with --nag only
   --seed, -s             Seed (-1 = random)
   --steps / --stage1-steps / --stage2-steps   Denoising steps
   --cfg-scale / --stg-scale   Guidance (dev pipelines)
   --lora PATH STRENGTH   LoRA, repeatable
   --no-audio             Skip audio decode and mux
   --video-decoder {conv,diffusion}   Video VAE decoder; diffusion is the LTX-2.5
-                         NADiffusionDecoder (sharper, slower, single tile)
+                         NADiffusionDecoder (sharper, slower, auto-tiled)
   --low-ram              Block streaming (converted packs)
   --tile-frames / --tile-spatial / --tile-overlap   Modality tiling
   --enhance-prompt       Rewrite the prompt with Gemma 3 first
 
-ltx-2-mlx a2v        Audio → video (dev model + CFG)
+ltx-2-mlx a2v        Audio → video (dev model + CFG; --distilled or --dfr without)
   --audio, -a  --audio-start  --image  --frame-rate  --stage1-steps  --stage2-steps  --cfg-scale  --stg-scale
 
-ltx-2-mlx retake     Regenerate latent frames [--start, --end) of --video (dev model)
+ltx-2-mlx retake     Regenerate latent frames [--start, --end) of --video (dev model, or --distilled)
   --video, -v  --start  --end  --steps  --cfg-scale  --stg-scale  --no-regen-audio
 
-ltx-2-mlx extend     Add --extend-frames latent frames --direction before|after (dev model)
-
-ltx-2-mlx keyframe   Interpolate --start and --end images (dev model + CFG)
+ltx-2-mlx extend     Add --extend-frames latent frames --direction before|after (dev model;
+                     --distilled: after only, --image anchors for the new frames)
 
 ltx-2-mlx ic-lora    Control video → video with an IC-LoRA
   --lora PATH STRENGTH  --video-conditioning PATH STRENGTH  --image
   --skip-stage-2 | --upsample-only [--refine-steps N] | --single-stage
 
-ltx-2-mlx hdr-ic-lora   Linear HDR output (.mp4 preview + .hdr.npz)
+ltx-2-mlx hdr-ic-lora   SDR video → HLG BT.2020 master + EXR frames (LTX-2.5; --input --hdr-lora --text-embeddings)
 ltx-2-mlx lipdub        Lip-dub a --reference-video with the LipDub IC-LoRA
 ltx-2-mlx enhance       Prompt enhancement only (--mode t2v|i2v)
 ltx-2-mlx info          Model files and memory estimate
@@ -405,6 +429,12 @@ animated in-progress previews. Run `ltx-2-mlx <command> --help` for defaults.
 - `LTX_MLX_CACHE_DIR` — where virtual packs for official weights are cached (default `<repo>/.cache/virtual-packs`).
 - `LTX2_GEMMA_EVAL_EVERY=N` / `LTX2_DIT_EVAL_EVERY=N` — `mx.eval` cadence that keeps Metal command buffers under the macOS GPU watchdog (defaults `1` / `8`; `0` disables).
 - `LTX2_GEMMA_MAX_LENGTH=N` — cap the padded Gemma length (default `1024`); lower values risk quality.
+- `LTX2_COMPUTE_DTYPE=float16` — run the DiT's attention and feed-forward in float16 (opt-in, faster).
+- `LTX2_SOL_TAU=1.0,1.25,1.5` — block-sparse video self-attention in the distilled stage 2 (unset = dense).
+- `LTX2_LORA_MODE=unfused` — apply LoRAs at run time instead of fusing them into quantized weights.
+
+The `keyframe` command was removed upstream (ltx-2-mlx 0.18, upstream LTX-2 v1.5.0):
+interpolate with `generate --two-stage --refine-audio` and both images bound as `guide`.
 
 ## Limits
 

@@ -67,7 +67,8 @@ def test_inspect_official_and_pack(official_dir: Path, tmp_path: Path):
     assert ltx_run.mode_availability(info, "t2v") is None
     assert "dev" in ltx_run.mode_availability(info, "retake")
     assert "dev" in ltx_run.mode_availability(info, "t2v", "two-stage")
-    assert "LTX-2.3" in ltx_run.mode_availability(info, "v2v")
+    assert ltx_run.mode_availability(info, "v2v") is None  # 2.5 IC-LoRAs are published
+    assert "LTX-2.3" in ltx_run.mode_availability(info, "lipdub")
 
     pack = tmp_path / "pack"
     pack.mkdir()
@@ -122,9 +123,23 @@ def test_generate_modes(official_dir: Path, media: dict[str, Path]):
     assert "--two-stages-hq" in two_stage and "--distilled" not in two_stage
 
 
-def test_auto_duration_omits_frames(official_dir: Path):
+def test_auto_duration_omits_frames(official_dir: Path, media: dict[str, Path]):
     argv = _plan(["t2v", "--model", str(official_dir), "-p", "x", "-o", "o.mp4", "--auto-duration"]).argv
     assert "--frames" not in argv
+    # The end anchor follows the predicted length.
+    flf = _plan(["flf2v", "--model", str(official_dir), "-p", "x", "--auto-duration",
+                 "--first", str(media["a.png"]), "--last", str(media["b.png"])]).argv  # fmt: skip
+    assert flf[flf.index(str(media["b.png"])) + 1] == "last"
+
+
+def test_distilled_edits_and_ic_lora_generations(official_dir: Path):
+    info = ltx_run.inspect_model(str(official_dir))  # distilled only, LTX-2.5
+    for mode in ("a2v", "retake", "extend"):
+        assert ltx_run.mode_availability(info, mode, distilled=True) is None
+        assert "dev transformer" in ltx_run.mode_availability(info, mode)
+    assert ltx_run.mode_availability(info, "v2v") is None
+    assert ltx_run.mode_availability(info, "hdr") is None
+    assert "LTX-2.3" in ltx_run.mode_availability(info, "lipdub")
 
 
 def test_other_modes(official_dir: Path, media: dict[str, Path], monkeypatch: pytest.MonkeyPatch):
@@ -143,8 +158,22 @@ def test_other_modes(official_dir: Path, media: dict[str, Path], monkeypatch: py
     a2v = _plan(["a2v", *common, "--audio", str(media["song.wav"]), "--audio-start", "2.5"]).argv
     assert a2v[0] == "a2v" and _value(a2v, "--audio-start") == ["2.5"]
 
+    # The keyframe command is gone upstream: two-stage with both images as guides replaces it.
     keyframe = _plan(["keyframe", *common, "--first", str(media["a.png"]), "--last", str(media["b.png"])]).argv
-    assert _value(keyframe, "--start") == [str(media["a.png"])]
+    assert keyframe[0] == "generate" and "--two-stage" in keyframe and "--refine-audio" in keyframe
+    images = [keyframe[i + 1 : i + 5] for i, token in enumerate(keyframe) if token == "--image"]
+    assert images == [[str(media["a.png"]), "0", "1.0", "guide"], [str(media["b.png"]), "48", "1.0", "guide"]]
+
+    for mode, extra in (("a2v", ["--audio", str(media["song.wav"])]), ("retake", ["--video", str(media["clip.mp4"])]),
+                        ("extend", ["--video", str(media["clip.mp4"])])):  # fmt: skip
+        assert "--distilled" in _plan([mode, *common, *extra, "--distilled"]).argv, mode
+    with pytest.raises(SystemExit, match="after the video only"):
+        _plan(["extend", *common, "--video", str(media["clip.mp4"]), "--distilled", "--direction", "before"])
+
+    hdr = _plan(["hdr", "--model", str(official_dir), "-o", "out.mp4", "--video", str(media["clip.mp4"]),
+                 "--lora", str(media["a.png"]), "--text-embeddings", str(media["b.png"])]).argv  # fmt: skip
+    assert hdr[0] == "hdr-ic-lora" and _value(hdr, "--input") == [str(media["clip.mp4"])]
+    assert "--prompt" not in hdr and "--quantize-on-load" not in hdr and "--text-embeddings" in hdr
 
     v2v = _plan(["v2v", *common, "--lora", "org/lora", "--control", str(media["clip.mp4"])]).argv
     assert v2v[0] == "ic-lora" and _value(v2v, "--lora", 2) == ["org/lora", "1.0"]

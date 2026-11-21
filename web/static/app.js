@@ -7,7 +7,9 @@
 
 const TASKS = Object.fromEntries(LTX_TASKS.map((t) => [t.id, t]));
 // Subcommands whose pipelines accept the --stepwise-* live preview flags.
-const PREVIEW_COMMANDS = new Set(["generate", "a2v", "retake", "extend", "keyframe", "ic-lora", "hdr-ic-lora", "lipdub"]);
+const PREVIEW_COMMANDS = new Set(["generate", "a2v", "retake", "extend", "ic-lora", "lipdub"]);
+//: Opt-in DiT environment switches the server passes to the render (it allowlists the names and values).
+const SOL_TAU = /^\s*\d+(\.\d+)?(\s*,\s*\d+(\.\d+)?)*\s*$/;
 
 const S = {
   model: {},
@@ -24,7 +26,7 @@ const S = {
     // media) or "custom" (customRatio); megapixels is the target size.
     aspect: "custom", customRatio: 704 / 448, megapixels: 0.32,
     autoDuration: false, autoMin: 1, autoMax: 8, seed: 42,
-    quantize: "8", lowRam: false, tileFrames: 1, tileSpatial: 1, tileOverlap: 2,
+    quantize: "8", lowRam: false, tileFrames: 1, tileSpatial: 1, tileOverlap: 2, computeDtype: "", solTau: "", loraMode: "",
     extraArgs: "", takeName: "",
     preview: { enabled: false, interval: 1, frames: 8, position: "middle", frame: 0 },
   },
@@ -113,6 +115,7 @@ function renderTask() {
   $("quantizeField").hidden = !blocks.quantize;
   $("lowRamField").hidden = !blocks.lowRam;
   $("tilingFields").hidden = !blocks.tiling;
+  $("envFields").hidden = !blocks.lowRam;
   $("performanceFields").hidden = !(blocks.quantize || blocks.lowRam || blocks.tiling);
 
   const main = task.fields.filter((f) => !f.advanced && visible(f, v));
@@ -414,6 +417,9 @@ function syncCommonInputs() {
   $("tileFrames").value = c.tileFrames;
   $("tileSpatial").value = c.tileSpatial;
   $("tileOverlap").value = c.tileOverlap;
+  $("computeDtype").value = c.computeDtype || "";
+  $("solTau").value = c.solTau || "";
+  $("loraMode").value = c.loraMode || "";
   $("extraArgs").value = c.extraArgs;
   $("takeName").value = c.takeName;
   renderDuration();
@@ -441,6 +447,9 @@ function collectErrors(task, v) {
   };
   checkFields(task.fields, v);
   if (blocks.canvas && (S.common.width % 32 || S.common.height % 32)) errors.push("Width and height must be multiples of 32.");
+  if (blocks.lowRam && (S.common.solTau || "").trim() && !SOL_TAU.test(S.common.solTau)) {
+    errors.push("Sparse stage 2 takes comma-separated numbers, e.g. 1.0,1.25,1.5.");
+  }
   const reason = S.model.configured ? task.requires(v, S.model, requiresContext(task)) : "No model configured.";
   if (reason) errors.push(reason);
   return errors;
@@ -469,6 +478,10 @@ function buildRequest(seed) {
     if (c.tileFrames > 1 || c.tileSpatial > 1) args.push("--tile-overlap", String(c.tileOverlap));
   }
   args.push(...splitArgs(c.extraArgs));
+  const env = {};
+  if (blocks.lowRam && c.computeDtype) env.LTX2_COMPUTE_DTYPE = c.computeDtype;
+  if (blocks.lowRam && c.loraMode) env.LTX2_LORA_MODE = c.loraMode;
+  if (blocks.lowRam && (c.solTau || "").trim()) env.LTX2_SOL_TAU = c.solTau.replace(/\s+/g, "");
   return {
     session: S.session,
     task_id: task.id,
@@ -478,6 +491,7 @@ function buildRequest(seed) {
     output: task.output,
     quantize: blocks.quantize ? c.quantize : undefined,
     preview: previewRequest(),
+    env,
     take_name: c.takeName || task.id,
     seed: blocks.seed ? seed : null,
     params: { ...snapshot(), seed },
@@ -500,7 +514,8 @@ function refreshPreview() {
     if (req.preview.frame !== null) tail.push(`--stepwise-frame ${req.preview.frame}`);
   }
   if (task.output !== "none") tail.push("--output <session outputs>");
-  $("cmdPreview").textContent = ["ltx-2-mlx", task.cmd, ...shown, ...tail].join(" ");
+  const envShown = Object.entries(req.env).map(([k, val]) => `${k}=${val}`);
+  $("cmdPreview").textContent = [...envShown, "ltx-2-mlx", task.cmd, ...shown, ...tail].join(" ");
   const errors = collectErrors(task, taskValues());
   $("renderBtn").disabled = errors.length > 0;
   $("queueSeedsBtn").disabled = errors.length > 0 || !(task.blocks && task.blocks.seed);
@@ -947,9 +962,9 @@ function renderModelCaps(info) {
     ...row("model", null, info.model),
     ...row("type", null, info.local ? (info.is_25 ? "LTX-2.5" : "LTX-2.3 / other") : "Hugging Face repo (not inspected)"),
     ...row("distilled", info.has_distilled, info.has_distilled ? "yes" : "no"),
-    ...row("dev", info.has_dev, info.has_dev ? "yes — two-stage, a2v, retake, extend, keyframe" : "no — dev-model tasks unavailable"),
-    ...row("distilled LoRA", info.has_distilled_lora, info.has_distilled_lora ? "yes" : "no — two-stage, hq, a2v, keyframe unavailable"),
-    ...row("IC-LoRA", !info.is_25, info.is_25 ? "not on LTX-2.5 packs" : "available"),
+    ...row("dev", info.has_dev, info.has_dev ? "yes — two-stage, hq, one-stage, dev a2v / retake / extend" : "no — dev-model tasks unavailable"),
+    ...row("distilled LoRA", info.has_distilled_lora, info.has_distilled_lora ? "yes" : "no — two-stage, hq and dev a2v unavailable"),
+    ...row("IC-LoRA", null, info.is_25 ? "LTX-2.5 IC-LoRAs (Lightricks/LTX-2.5-22b-IC-LoRA-*), SDR → HDR; no lip dub" : "LTX-2.3 IC-LoRAs, lip dub; no SDR → HDR"),
   );
 }
 
@@ -1275,6 +1290,9 @@ function bindCommon() {
   $("autoDuration").addEventListener("change", (e) => { c.autoDuration = e.target.checked; renderDuration(); refreshPreview(); saveSettings(); });
   $("quantize").addEventListener("change", (e) => { c.quantize = e.target.value; refreshPreview(); saveSettings(); });
   $("lowRam").addEventListener("change", (e) => { c.lowRam = e.target.checked; refreshPreview(); saveSettings(); });
+  $("computeDtype").addEventListener("change", (e) => { c.computeDtype = e.target.value; refreshPreview(); saveSettings(); });
+  $("loraMode").addEventListener("change", (e) => { c.loraMode = e.target.value; refreshPreview(); saveSettings(); });
+  $("solTau").addEventListener("input", (e) => { c.solTau = e.target.value; refreshPreview(); saveSettings(); });
   $("extraArgs").addEventListener("input", (e) => { c.extraArgs = e.target.value; refreshPreview(); saveSettings(); });
   $("takeName").addEventListener("input", (e) => { c.takeName = e.target.value; saveSettings(); });
   const previewChanged = () => { renderPreviewOptions(); refreshPreview(); saveSettings(); };

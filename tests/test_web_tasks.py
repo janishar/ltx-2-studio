@@ -160,11 +160,159 @@ def test_distilled_lora_gates_stage_two_pipelines() -> None:
           distilled: t.generateRequires({{pipeline: "distilled"}}, m),
           withLora: t.generateRequires({{pipeline: "two-stage"}}, ok),
           a2v: req("a2v", {{}}),
-          keyframe: req("keyframe", {{}}),
           retake: req("retake", {{}}),
         }}));"""
     )
     assert "distilled LoRA" in cases["twoStage"] and "distilled LoRA" in cases["hq"]
-    assert "distilled LoRA" in cases["a2v"] and "distilled LoRA" in cases["keyframe"]
+    assert "distilled LoRA" in cases["a2v"]
     for key in ("explicit", "oneStage", "distilled", "withLora", "retake"):
         assert cases[key] is None, (key, cases[key])
+
+
+# --- options synced from upstream ltx-2-mlx 0.18.0 ---
+
+CTX = "{frames: 49, fps: 24, width: 704, height: 448, seed: 1, inputMeta: () => ({fps: 24, duration: 4})}"
+
+
+def _build(task_id: str, values: dict) -> list:
+    """``task.build(values)`` with tokens flattened to strings (``{input: x}`` -> ``in:x``)."""
+    return _node(
+        f"""const task = t.LTX_TASKS.find((x) => x.id === {json.dumps(task_id)});
+        const args = task.build({json.dumps(values)}, {CTX});
+        console.log(JSON.stringify(args.map((a) => typeof a === "object" ? (a.input ? "in:" + a.input : "path:" + a.path) : a)));"""
+    )
+
+
+def _requires(task_id: str, values: dict, model: dict) -> object:
+    return _node(
+        f"""const task = t.LTX_TASKS.find((x) => x.id === {json.dumps(task_id)});
+        console.log(JSON.stringify(task.requires({json.dumps(values)}, {json.dumps(model)}, {{frames: 49}})));"""
+    )
+
+
+def test_keyframe_task_is_gone() -> None:
+    ids = _node("console.log(JSON.stringify(t.LTX_TASKS.map((x) => x.id)))")
+    assert "keyframe" not in ids
+    cmds = _node("console.log(JSON.stringify(t.LTX_TASKS.map((x) => x.cmd)))")
+    assert "keyframe" not in cmds
+
+
+def test_negative_prompt_and_nag() -> None:
+    cfg = _build("t2v", {"pipeline": "two-stage", "negativePrompt": "blur"})
+    assert cfg[cfg.index("--negative-prompt") + 1] == "blur" and "--nag" not in cfg
+    nag = _build(
+        "t2v", {"pipeline": "distilled", "nag": True, "negativePrompt": "blur", "nagScale": 9, "nagVideoOnly": True}
+    )
+    assert (
+        nag[:2] == ["--distilled", "--nag"] and "--nag-video-only" in nag and nag[nag.index("--nag-scale") + 1] == "9"
+    )
+    # Without NAG the distilled path never gets a negative prompt (the CLI would reject it) ...
+    assert "--negative-prompt" not in _build("t2v", {"pipeline": "distilled", "negativePrompt": "blur"})
+    # ... and the form says why instead.
+    assert "NAG" in _requires("t2v", {"pipeline": "distilled", "negativePrompt": "blur"}, MODEL_25)
+    assert "negative prompt" in _requires("t2v", {"pipeline": "distilled", "nag": True}, MODEL_25)
+    assert _requires("t2v", {"pipeline": "dfr", "nag": True, "negativePrompt": "x"}, MODEL_25) is None
+
+
+def test_refine_audio_and_dfr() -> None:
+    assert "--refine-audio" in _build("t2v", {"pipeline": "two-stage", "refineAudio": True})
+    assert "--refine-audio" not in _build("t2v", {"pipeline": "two-stages-hq", "refineAudio": True})
+    dfr = _build(
+        "t2v", {"pipeline": "dfr", "spatialUpscalings": "2", "temporalUpscalings": "1", "generatedKeyframes": 3}
+    )
+    assert dfr[0] == "--dfr" and "--spatial-upscalings" in dfr and "--temporal-upscalings" in dfr
+    assert "--num-generated-keyframes" not in dfr  # DFR places its own keyframes
+    assert "--spatial-upscalings" not in _build("t2v", {"pipeline": "dfr"})
+    assert "LTX-2.5" in _requires("t2v", {"pipeline": "dfr"}, MODEL_23)
+
+
+def test_image_bindings() -> None:
+    assert _build("i2v", {"image": "a.png"})[-4:] == ["--image", "in:a.png", "0", "1"]
+    assert _build("i2v", {"image": "a.png", "binding": "guide"})[-1] == "guide"
+    flf = _build("flf2v", {"first": "a.png", "last": "b.png", "bindings": "guide"})
+    assert flf[-10:] == ["--image", "in:a.png", "0", "1", "guide", "--image", "in:b.png", "last", "1", "guide"]
+    anchors = _build("anchors", {"anchors": [{"image": "a.png", "time": 1, "binding": "replace"}]})
+    assert anchors[-5:] == ["--image", "in:a.png", "24", "1", "replace"]
+
+
+def test_prompt_relay_on_audio() -> None:
+    args = _build(
+        "story", {"beats": [{"text": "a"}, {"text": "b"}], "relayAudioStrength": 0.5, "relayAudioEpsilon": 0.01}
+    )
+    assert args[args.index("--relay-audio-strength") + 1] == "0.5"
+    assert args[args.index("--relay-audio-epsilon") + 1] == "0.01"
+
+
+def test_distilled_a2v_retake_extend() -> None:
+    a2v = _build("a2v", {"audio": "s.wav", "pipeline": "distilled", "cfg": 3, "negativePrompt": "x"})
+    assert "--distilled" in a2v and "--cfg-scale" not in a2v and "--negative-prompt" not in a2v
+    assert "--dfr" in _build("a2v", {"audio": "s.wav", "pipeline": "dfr"})
+    dev = _build("a2v", {"audio": "s.wav", "cfg": 3, "teacache": True})
+    assert "--distilled" not in dev and "--cfg-scale" in dev and "--enable-teacache" in dev
+    assert "--enable-teacache" not in _build("a2v", {"audio": "s.wav", "pipeline": "distilled", "teacache": True})
+    assert "TeaCache" in _requires("a2v", {"teacache": True}, MODEL_25)
+    retake = _build("retake", {"video": "v.mp4", "pipeline": "distilled", "stg": 1})
+    assert "--distilled" in retake and "--stg-scale" not in retake
+    extend = _build(
+        "extend",
+        {
+            "video": "v.mp4",
+            "addSeconds": 1,
+            "pipeline": "distilled",
+            "direction": "before",
+            "anchors": [{"image": "a.png", "time": 9}],
+        },
+    )
+    # Distilled extend continues after the video only; anchor frames count the new frames (clamped to 8 x 3 - 1).
+    assert "--direction" not in extend and extend[-4:] == ["--image", "in:a.png", "23", "1"]
+    # The distilled variants need the distilled transformer, not the dev one.
+    no_dev = {**MODEL_25, "has_dev": False}
+    for task in ("a2v", "retake", "extend"):
+        assert _requires(task, {"pipeline": "distilled"}, no_dev) is None, task
+        assert "dev transformer" in _requires(task, {}, no_dev), task
+
+
+def test_tiling_left_on_generate_only() -> None:
+    # Upstream refuses --tile-* on pipelines that ignore it (a2v, ic-lora, ...).
+    tiled = _node(
+        "console.log(JSON.stringify(t.LTX_TASKS.filter((x) => x.blocks && x.blocks.tiling).map((x) => x.cmd)))"
+    )
+    assert set(tiled) == {"generate"}
+
+
+def test_sdr_to_hdr_task() -> None:
+    args = _build(
+        "hdr-ic-lora",
+        {
+            "source": "sdr.mp4",
+            "hdrLora": "/l.safetensors",
+            "textEmbeddings": "/e.safetensors",
+            "exrColorspace": "acescct",
+            "highQuality": True,
+        },
+    )
+    assert args == [
+        "--input",
+        "in:sdr.mp4",
+        "--hdr-lora",
+        "path:/l.safetensors",
+        "--text-embeddings",
+        "path:/e.safetensors",
+        "--exr-colorspace",
+        "acescct",
+        "--high-quality",
+    ]
+    assert "LTX-2.5" in _requires("hdr-ic-lora", {}, MODEL_23)
+    assert _requires("hdr-ic-lora", {}, MODEL_25) is None
+    blocks = _node('console.log(JSON.stringify(t.LTX_TASKS.find((x) => x.id === "hdr-ic-lora").blocks))')
+    assert "prompt" not in blocks and "quantize" not in blocks
+
+
+def test_ic_lora_runs_on_25_with_a_25_lora() -> None:
+    assert (
+        _requires("ic-lora", {"loras": [{"path": "Lightricks/LTX-2.5-22b-IC-LoRA-Refine-Details"}]}, MODEL_25) is None
+    )
+    assert "LTX-2.3 IC-LoRA" in _requires(
+        "ic-lora", {"loras": [{"path": "Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control"}]}, MODEL_25
+    )
+    assert _requires("ic-lora", {"loras": [{"path": "Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control"}]}, MODEL_23) is None

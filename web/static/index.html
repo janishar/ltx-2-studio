@@ -145,6 +145,17 @@
           <label>Tile spatial<input type="number" id="tileSpatial" min="1" value="1"></label>
           <label>Tile overlap<input type="number" id="tileOverlap" min="0" value="2"></label>
         </div>
+        <div class="fields" id="envFields">
+          <label>Compute dtype<select id="computeDtype">
+            <option value="">Default (float32 inside the blocks)</option>
+            <option value="float16">float16 — faster attention + feed-forward</option>
+          </select></label>
+          <label>LoRA mode<select id="loraMode">
+            <option value="">Fused (default)</option>
+            <option value="unfused">Unfused — keeps small LoRAs' detail on quantized weights</option>
+          </select></label>
+          <label>Sparse stage 2 (Sol τ)<input type="text" id="solTau" placeholder="off · e.g. 1.0,1.25,1.5" autocomplete="off" spellcheck="false"></label>
+        </div>
       </div>
       <label class="labelfield">Extra arguments<input type="text" id="extraArgs" placeholder="--stepwise-interval 2" autocomplete="off" spellcheck="false"></label>
     </details>

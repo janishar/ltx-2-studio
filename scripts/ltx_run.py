@@ -11,13 +11,13 @@ Modes:
     flf2v     first + last frame -> video      (generate, two image anchors)
     anchors   several images at chosen times   (generate, N image anchors)
     story     timed prompt beats -> video      (generate --segment, Prompt Relay)
-    a2v       audio (+ image) -> video         (a2v; dev model)
-    retake    regenerate a time range of video (retake; dev model)
-    extend    add seconds before/after a video (extend; dev model)
-    keyframe  interpolate between two images   (keyframe; dev model)
+    a2v       audio (+ image) -> video         (a2v; dev model, or --distilled)
+    retake    regenerate a time range of video (retake; dev model, or --distilled)
+    extend    add seconds before/after a video (extend; dev model, or --distilled: after only)
+    keyframe  interpolate between two images   (generate --two-stage, both images as guides)
     v2v       control video + IC-LoRA -> video (ic-lora)
-    hdr       HDR IC-LoRA video                (hdr-ic-lora)
-    lipdub    re-sync a video to its audio     (lipdub)
+    hdr       SDR video -> HLG master + EXR    (hdr-ic-lora; LTX-2.5)
+    lipdub    re-sync a video to its audio     (lipdub; LTX-2.3)
     modes     show which modes the model supports
     demo      run every supported mode, chaining outputs as inputs
 
@@ -97,6 +97,8 @@ MODE_OPTION_DEFAULTS: dict[str, object] = {
     "lora": None,
     "lora_strength": 1.0,
     "control": None,
+    "distilled": False,
+    "text_embeddings": None,
 }
 
 DEV_MODES = {"a2v", "retake", "extend", "keyframe"}
@@ -104,6 +106,8 @@ DEV_MODES = {"a2v", "retake", "extend", "keyframe"}
 DISTILLED_LORA_MODES = {"a2v", "keyframe"}
 DISTILLED_LORA_PIPELINES = {"two-stage", "hq"}
 IC_LORA_MODES = {"v2v", "hdr", "lipdub"}
+#: Modes whose dev pipeline has a distilled variant (``--distilled``).
+DISTILLABLE_MODES = {"a2v", "retake", "extend"}
 GENERATE_MODES = {"t2v", "i2v", "flf2v", "anchors", "story"}
 
 
@@ -184,9 +188,12 @@ def inspect_model(model: str) -> ModelInfo:
 
 
 def mode_availability(
-    info: ModelInfo, mode: str, pipeline: str = "distilled", video_decoder: str = "conv"
+    info: ModelInfo, mode: str, pipeline: str = "distilled", video_decoder: str = "conv", distilled: bool = False
 ) -> str | None:
-    """Return why ``mode`` cannot run on ``info``, or ``None`` if it can."""
+    """Return why ``mode`` cannot run on ``info``, or ``None`` if it can.
+
+    ``distilled`` selects the distilled variant of a2v / retake / extend.
+    """
     if mode in GENERATE_MODES:
         if video_decoder == "diffusion" and not info.has_diffusion_decoder:
             return info.missing_diffusion_decoder_reason()
@@ -198,12 +205,16 @@ def mode_availability(
         if not needs_dev and not info.has_distilled:
             return "needs the distilled transformer (not found in model)"
         return None
+    if distilled and mode in DISTILLABLE_MODES:
+        return None if info.has_distilled else "--distilled needs the distilled transformer (not found in model)"
     if mode in DEV_MODES and not info.has_dev:
         return info.missing_dev_reason()
     if mode in DISTILLED_LORA_MODES and not info.has_distilled_lora:
         return info.missing_distilled_lora_reason()
-    if mode in IC_LORA_MODES and info.is_25:
-        return "IC-LoRA modes run on LTX-2.3 packs only in ltx-2-studio"
+    if mode == "lipdub" and info.is_25:
+        return "runs on LTX-2.3 packs only (no LTX-2.5 LipDub LoRA published)"
+    if mode == "hdr" and info.local and not info.is_25:
+        return "runs on LTX-2.5 models only (the SDR-to-HDR IC-LoRA is a 2.5 LoRA)"
     return None
 
 
@@ -326,14 +337,13 @@ def build_plan(args: argparse.Namespace) -> Plan:
         argv = _common(args, "generate", output) + [GENERATE_PIPELINES[args.pipeline][0]] + _size_frames(args)
         if args.no_audio:
             argv.append("--no-audio")
-        last_frame = (args.frames - 1) if not args.auto_duration else None
+        # `last` follows the frame count the DurationHead picks under --auto-duration.
+        last_frame = str(args.frames - 1) if not args.auto_duration else "last"
         if mode == "i2v":
             argv += ["--image", _require_file(args.image, "--image"), "0", str(args.strength)]
         elif mode == "flf2v":
-            if last_frame is None:
-                raise SystemExit("error: flf2v needs a fixed length; drop --auto-duration")
             argv += ["--image", _require_file(args.first, "--first"), "0", str(args.strength)]
-            argv += ["--image", _require_file(args.last, "--last"), str(last_frame), str(args.strength)]
+            argv += ["--image", _require_file(args.last, "--last"), last_frame, str(args.strength)]
         elif mode == "anchors":
             if not args.anchor:
                 raise SystemExit("error: anchors needs at least one --anchor IMAGE@SECONDS[@STRENGTH]")
@@ -357,10 +367,14 @@ def build_plan(args: argparse.Namespace) -> Plan:
             argv += ["--frames", str(args.frames)]
         if args.image:
             argv += ["--image", _require_file(args.image, "--image"), "0", str(args.strength)]
+        if args.distilled:
+            argv.append("--distilled")
     elif mode in ("retake", "extend"):
         video = _require_file(args.video, "--video")
         fps, duration = probe_video(Path(video))
         argv = _common(args, mode, output) + ["--video", video]
+        if args.distilled:
+            argv.append("--distilled")
         if mode == "retake":
             end_seconds = duration if args.to is None else args.to
             start, end = seconds_to_latent(args.from_, fps), max(seconds_to_latent(end_seconds, fps), 1)
@@ -373,22 +387,40 @@ def build_plan(args: argparse.Namespace) -> Plan:
                 f"retake {args.from_:.2f}s-{end_seconds:.2f}s -> latent frames [{start}, {end}) at {fps:g} fps"
             )
         else:
+            if args.distilled and args.direction != "after":
+                raise SystemExit("error: extend --distilled continues after the video only")
             latent = max(1, math.ceil(args.add_seconds * fps / 8))
             argv += ["--extend-frames", str(latent), "--direction", args.direction]
             notes.append(f"extend {args.direction} by {latent} latent frames (~{latent * 8 / fps:.2f}s at {fps:g} fps)")
     elif mode == "keyframe":
-        argv = _common(args, "keyframe", output) + _size_frames(args)
-        argv += ["--start", _require_file(args.first, "--first"), "--end", _require_file(args.last, "--last")]
-    elif mode in ("v2v", "hdr"):
-        subcommand = "ic-lora" if mode == "v2v" else "hdr-ic-lora"
-        argv = _common(args, subcommand, output) + _size_frames(args)
+        # The keyframe command is gone upstream (v1.5.0); its replacement is two-stage with both images as guides.
+        argv = _common(args, "generate", output) + ["--two-stage", "--refine-audio"] + _size_frames(args)
+        last_frame = str(args.frames - 1) if not args.auto_duration else "last"
+        argv += ["--image", _require_file(args.first, "--first"), "0", str(args.strength), "guide"]
+        argv += ["--image", _require_file(args.last, "--last"), last_frame, str(args.strength), "guide"]
+    elif mode == "hdr":
+        if not args.lora or not args.text_embeddings:
+            raise SystemExit(
+                "error: hdr needs --lora FILE and --text-embeddings FILE (Lightricks/LTX-2.5-22b-IC-LoRA-SDR-To-HDR)"
+            )
+        argv = ["hdr-ic-lora", "--model", args.model, "--input", _require_file(args.video, "--video")]
+        argv += ["--output", str(output), "--seed", str(args.seed)]
+        argv += [
+            "--hdr-lora",
+            _require_file(args.lora, "--lora"),
+            "--text-embeddings",
+            _require_file(args.text_embeddings, "--text-embeddings"),
+        ]
+        if args.low_ram:
+            argv.append("--low-ram")
+    elif mode == "v2v":
+        argv = _common(args, "ic-lora", output) + _size_frames(args)
         if not args.lora:
             raise SystemExit(f"error: {mode} needs --lora PATH_OR_REPO")
         argv += ["--lora", args.lora, str(args.lora_strength)]
-        if args.control:
-            argv += ["--video-conditioning", _require_file(args.control, "--control"), str(args.strength)]
-        elif mode == "v2v":
+        if not args.control:
             raise SystemExit("error: v2v needs --control VIDEO (depth / canny / pose / motion tracks)")
+        argv += ["--video-conditioning", _require_file(args.control, "--control"), str(args.strength)]
         if args.image:
             argv += ["--image", _require_file(args.image, "--image"), "0", str(args.strength)]
     elif mode == "lipdub":
@@ -438,9 +470,9 @@ MODE_SUMMARY: dict[str, str] = {
     "a2v": "audio (+ image) -> video",
     "retake": "regenerate a time range of a video",
     "extend": "add seconds before/after a video",
-    "keyframe": "interpolate between two images (dev + CFG)",
+    "keyframe": "interpolate between two images (two-stage + guides)",
     "v2v": "control video + IC-LoRA -> video",
-    "hdr": "HDR IC-LoRA -> video",
+    "hdr": "SDR video -> HLG master + EXR frames",
     "lipdub": "lip-sync a video to its audio",
 }
 
@@ -460,8 +492,7 @@ def cmd_modes(args: argparse.Namespace) -> int:
         print(f"\nDev-model modes need {OFFICIAL_DEV} (official) or transformer-dev.safetensors (mlx-forge pack).")
     if info.local and info.has_dev and not info.has_distilled_lora:
         print(f"two-stage, hq, a2v and keyframe also need {OFFICIAL_DISTILLED_LORA} (official loras/ folder).")
-    if info.is_25:
-        print("IC-LoRA modes (v2v, hdr, lipdub) need an LTX-2.3 pack plus the matching Lightricks IC-LoRA.")
+    print("IC-LoRA modes need the matching Lightricks IC-LoRA: v2v on 2.3 or 2.5, hdr on 2.5, lipdub on 2.3.")
     return 0
 
 
@@ -583,28 +614,35 @@ def build_parser() -> argparse.ArgumentParser:
     p = mode("story")
     p.add_argument("--beat", action="append", help="local prompt for the next slice of time, repeatable")
     p.add_argument("--image", "-i", help="optional start image")
+    distilled_help = "distilled model, no CFG (experimental; much faster)"
     p = mode("a2v")
+    p.add_argument("--distilled", action="store_true", help=distilled_help)
     p.add_argument("--audio", "-a", required=True, help="audio file driving the video")
     p.add_argument("--audio-start", type=float, default=0.0, help="seconds into the audio to start")
     p.add_argument("--image", "-i", help="optional start image")
     p = mode("retake")
+    p.add_argument("--distilled", action="store_true", help=distilled_help)
     p.add_argument("--video", "-v", required=True)
     p.add_argument("--from", dest="from_", type=float, default=0.0, help="start second (default: 0)")
     p.add_argument("--to", type=float, help="end second (default: end of video)")
     p.add_argument("--keep-audio", action="store_true", help="keep the original audio")
     p = mode("extend")
+    p.add_argument("--distilled", action="store_true", help=distilled_help + "; after only")
     p.add_argument("--video", "-v", required=True)
     p.add_argument("--add-seconds", type=float, default=2.0, help="seconds to add (default: 2)")
     p.add_argument("--direction", choices=["after", "before"], default="after")
     p = mode("keyframe")
     p.add_argument("--first", required=True)
     p.add_argument("--last", required=True)
-    for name in ("v2v", "hdr"):
-        p = mode(name)
-        p.add_argument("--lora", help="IC-LoRA path or HF repo")
-        p.add_argument("--lora-strength", type=float, default=1.0)
-        p.add_argument("--control", help="control video (depth / canny / pose / tracks / SDR source)")
-        p.add_argument("--image", "-i", help="optional start image")
+    p = mode("v2v")
+    p.add_argument("--lora", help="IC-LoRA path or HF repo")
+    p.add_argument("--lora-strength", type=float, default=1.0)
+    p.add_argument("--control", help="control video (depth / canny / pose / tracks)")
+    p.add_argument("--image", "-i", help="optional start image")
+    p = mode("hdr", needs_prompt=False)
+    p.add_argument("--video", "-v", required=True, help="SDR source video (8k+1 frames)")
+    p.add_argument("--lora", help="local ltx-2.5-22b-ic-lora-sdr-to-hdr-1.0.safetensors")
+    p.add_argument("--text-embeddings", help="local ltx-2.5-22b-ic-lora-sdr-to-hdr-scene-emb.safetensors")
     p = mode("lipdub")
     p.add_argument("--video", "-v", required=True, help="reference video whose audio drives the lips")
     p.add_argument("--lora", help="LipDub IC-LoRA path or HF repo")
@@ -652,7 +690,7 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_demo(args)
 
     info = inspect_model(args.model)
-    reason = mode_availability(info, args.mode, args.pipeline, args.video_decoder)
+    reason = mode_availability(info, args.mode, args.pipeline, args.video_decoder, getattr(args, "distilled", False))
     if reason is not None:
         if not args.dry_run:
             raise SystemExit(f"error: {args.mode} {reason} (use --dry-run to see the command anyway)")

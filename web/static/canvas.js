@@ -2,7 +2,7 @@
 // also require()-able from Node for tests.
 //
 // LTX encodes 32× spatially, so every dimension must be a multiple of 32.
-// Two-stage pipelines (distilled, two-stage, HQ, a2v, keyframe, IC-LoRA,
+// Two-stage pipelines (distilled, two-stage, HQ, DFR, a2v, IC-LoRA,
 // lip dub) render stage 1 at half size and floor that to 32, so their output
 // is effectively a multiple of 64. Only `generate --one-stage` renders at the
 // requested size directly.

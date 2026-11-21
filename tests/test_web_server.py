@@ -72,9 +72,30 @@ def test_build_argv_generate(platform, state, runner):
     assert argv[argv.index("--output") + 1] == str(output)
 
 
+def test_hdr_takes_no_text_encoder_quantize_or_preview(state, runner):
+    state.gemma = "mlx-community/gemma-3-12b-it-4bit"
+    argv, output, _ = runner.build_argv(
+        {"subcommand": "hdr-ic-lora", "quantize": "8", "preview": {"interval": 1}, "args": ["--seed", "1"]}
+    )
+    assert "--model" in argv and "--output" in argv and output is not None
+    for flag in ("--gemma", "--quantize-on-load", "--stepwise-image-output-dir"):
+        assert flag not in argv, flag
+
+
+def test_render_env_is_allowlisted(state, runner):
+    assert runner.render_env({}) == {}
+    env = {"LTX2_COMPUTE_DTYPE": "float16", "LTX2_SOL_TAU": "1.0,1.25,1.5", "LTX2_LORA_MODE": "unfused"}
+    assert runner.render_env({"env": env}) == env
+    for bad in ({"PATH": "/tmp"}, {"LTX2_COMPUTE_DTYPE": "int8"}, {"LTX2_SOL_TAU": "1;rm"}, {"LTX2_SOL_TAU": 1.0}):
+        with pytest.raises(ValueError, match="unsupported render setting"):
+            runner.render_env({"env": bad})
+
+
 def test_build_argv_rejects_bad_requests(state, runner):
     with pytest.raises(ValueError, match="unsupported command"):
         runner.build_argv({"subcommand": "rm", "args": []})
+    with pytest.raises(ValueError, match="unsupported command"):
+        runner.build_argv({"subcommand": "keyframe", "args": []})  # removed upstream (v1.5.0)
     with pytest.raises(ValueError, match="input not found"):
         runner.build_argv({"subcommand": "generate", "args": [{"input": "missing.png"}]})
     with pytest.raises(ValueError, match="bad argument"):
@@ -639,3 +660,25 @@ def test_a_finished_render_keeps_what_it_made_through_helmstudio(platform, state
     (folder,) = platform.records["folders"]
     assert list(folder["doc"]["files"]) == ["source/source_000.mp4"]
     assert [reported["state"] for reported in platform.job_rows.values()] == ["succeeded", "succeeded"]
+
+
+def test_render_env_reaches_the_pipeline_process(platform, state, runner, monkeypatch):
+    seen: dict[str, str] = {}
+    real_popen = server.subprocess.Popen
+
+    def popen(argv: list[str], **kwargs: Any) -> Any:
+        if argv[1:3] != ["-m", "ltx_pipelines_mlx"]:
+            return real_popen(argv, **kwargs)
+        seen.update(kwargs["env"])
+        return FakePipeline(argv)
+
+    monkeypatch.setattr(server.subprocess, "Popen", popen)
+    monkeypatch.setattr(server, "ffprobe", lambda path: {})
+    state.activate("session-1")
+    request = {"session": "session-1", "subcommand": "generate", "task_id": "t2v", "args": ["--prompt", "x"],
+               "env": {"LTX2_COMPUTE_DTYPE": "float16"}}  # fmt: skip
+    job = runner.jobs[runner.submit(request)["id"]]
+    assert job["argv_display"].startswith("LTX2_COMPUTE_DTYPE=float16 ltx-2-mlx generate")
+    runner._run(job)
+    assert job["status"] == "done", job.get("error")
+    assert seen["LTX2_COMPUTE_DTYPE"] == "float16"
